@@ -30,8 +30,8 @@ flowchart LR
 | Path | Best For | Recommended Engine | Key Files |
 | :--- | :--- | :--- | :--- |
 | **Plan A: Pure Colab L4 Pool** | No local GPU, or 24/7 travel without leaving a desktop powered on | [`Basalt-Ada`](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.2`, `NVFP4`, `dflash2`, `kv=nvfp4`) | [`configs/basalt-colab-l4-24gb.example.json`](configs/basalt-colab-l4-24gb.example.json) · [`scripts/colab/bootstrap-basalt-ada.example.sh`](scripts/colab/bootstrap-basalt-ada.example.sh) |
-| **Plan B: Local GPU Only (16GB / 24GB+)** | RTX 5060 Ti 16GB, RTX 4090, RTX 5090, etc. | [`Basalt v0.11.0`](https://github.com/jesdga95/basalt) (Blackwell) or `Basalt-Ada` (Ada) | [`configs/basalt-rtx5060ti-16gb.example.json`](configs/basalt-rtx5060ti-16gb.example.json) · [`scripts/windows/disable-wddm-idle-throttle.ps1`](scripts/windows/disable-wddm-idle-throttle.ps1) |
-| **Plan C: Hybrid (Colab + Local GPU)** | Desktop/gaming during the day, local GPU at night to save Colab CUs | Both engines + Orchestrator + `llm-ctl` | [`configs/orchestrator.env.example`](configs/orchestrator.env.example) · [`scripts/windows/llm-ctl.example.json`](scripts/windows/llm-ctl.example.json) |
+| **Plan B: Local GPU Only (16GB / 24GB+)** | RTX 5060 Ti 16GB, RTX 4090, RTX 5090, etc. | [`Basalt v0.11.0`](https://github.com/jesdga95/basalt) (Blackwell) or `Basalt-Ada` (Ada) | [`configs/basalt-rtx5060ti-16gb-linux.example.json`](configs/basalt-rtx5060ti-16gb-linux.example.json) · [`configs/basalt-rtx5060ti-16gb.example.json`](configs/basalt-rtx5060ti-16gb.example.json) |
+| **Plan C: Hybrid (Colab + Local GPU)** | Desktop/gaming when needed, headless Linux or local GPU when idle | Both engines + Orchestrator + Proxmox auto-handoff or `llm-ctl` | [`docs/proxmox-linux-gpu-handoff.en.md`](docs/proxmox-linux-gpu-handoff.en.md) · [`configs/orchestrator.env.example`](configs/orchestrator.env.example) |
 
 ---
 
@@ -45,12 +45,18 @@ flowchart LR
 | `seppia v0.8.2` (`UD-IQ4_XS`, `int8 KV`) | `131K × 2` | `21.3G / 30.8G` | `106.5 t/s` | `4.90s` | **`0% (broken)`** | Head-of-line block | Not recommended |
 | **`Basalt-Ada v0.10.0-ada.2` (`NVFP4`, `kv=nvfp4`, `dflash2`)** | **`262K × 2`** | **`21.9G / 31.5G`** | **`97.8 t/s`** | **`6.50s`** | **`99.7%` (`0.18s`)** | **`175 t/s`** | **Primary L4 engine** |
 
-### Local RTX 5060 Ti 16GB (Windows 11 VM, `Basalt v0.11.0`, `NVFP4`, `kv=nvfp4`, `262K × 2`)
+### Local RTX 5060 Ti 16 GB (`Basalt v0.11.0`, `NVFP4`, `kv=nvfp4`, `262K × 2`: Windows 11 VM vs Headless Linux VM)
 
-- **Warm load**: `22.7s` for `29.3 GiB` (`6,437 / 10,240` experts resident in 16 GB VRAM + `16.5 GiB` in host RAM, `856 MiB` free VRAM)
-- **Code generation (`1,024 tok`)**: **`253.2 tok/s`**, TTFT `0.28s`, DFlash 2 accept `75%` (`dl=4.89`), VRAM expert hit **`94.1%`**, `pcie=0.0%`
-- **Structured JSON (`512 tok`, `reasoning-wrap-up: "bare"`)**: **`200.9 tok/s`**, TTFT `0.42s`, VRAM expert hit **`97.0%`**
-- **Overnight production traffic** (with `6 GiB RAM + 16 GiB NVMe` conversation cache): mean `3.43s`, P50 `1.27s`, P50 TTFT **`0.08s`**
+| Metric | Windows 11 VM (`v0.11.0`) | **Headless Ubuntu 24.04 VM (`v0.11.0`)** | Delta |
+| :--- | :--- | :--- | :--- |
+| Service reload | `22.7s` (`29.3 GiB`) | **`16.5s`** (`41.9 GiB`, with `ple-io=ram`) | `6.2s` faster; cold VM boot-to-ready `~51–54s` |
+| Resident VRAM experts | `6,437 / 10,240` (`10,864 MiB`) | **`6,994 / 10,240`** (`11,804 MiB`) | No WDDM: **`+557` experts / `+1.0 GiB` VRAM** |
+| Python LRU (`1,024 tok`) | `253.2 tok/s` / TTFT `0.28s` / hit `94.1%` | **`357.9 tok/s` (+41.4%)** / TTFT **`0.12s` (-57%)** / hit **`97.8%`** | DFlash 2 accept `77.0%`, `pcie=0.0%` |
+| Structured JSON (`512 tok`) | `200.9 tok/s` / TTFT `0.42s` / hit `97.0%` | `182.7 tok/s` / TTFT **`0.25s` (-40%)** / hit `96.4%` | `T=0.2` draft variance; TTFT `-40%` |
+| `io_uring` vs `epoll` (`1,024 tok`) | *(not run)* | **`186.1 tok/s`** / TTFT **`0.15s`** / hit **`98.6%`** | `pcie=0.0%` |
+
+- **Proxmox VE Automatic Single-GPU Handoff**: Share one RTX 5060 Ti seamlessly between Windows 11 (gaming priority) and a headless Ubuntu 24.04 Basalt VM via [`scripts/proxmox/pve_gpu_handoff.py`](scripts/proxmox/pve_gpu_handoff.py) — Windows start stops the Linux VM in **`5.5s`** and claims the GPU (`13s` total, zero Code 43); Windows shutdown returns the GPU and boots Basalt to `loaded: true` in **`52.5s`** with webhook notifications (see [`docs/proxmox-linux-gpu-handoff.en.md`](docs/proxmox-linux-gpu-handoff.en.md)).
+- **Overnight production traffic** (Windows `6 GiB RAM + 16 GiB NVMe` conversation cache): mean `3.43s`, P50 `1.27s`, P50 TTFT **`0.08s`**.
 
 ---
 
@@ -72,9 +78,11 @@ flowchart LR
 ## Documentation & Runtime Code
 
 - [`docs/deployment-and-tuning-guide.en.md`](docs/deployment-and-tuning-guide.en.md) / [`docs/deployment-and-tuning-guide.md`](docs/deployment-and-tuning-guide.md) — Full deployment, off-peak rotation, failover, proxy stability, and troubleshooting handbook (English & Chinese)
-- [`docs/basalt-tuning-cheatsheet.en.md`](docs/basalt-tuning-cheatsheet.en.md) / [`docs/basalt-tuning-cheatsheet.md`](docs/basalt-tuning-cheatsheet.md) — Side-by-side RTX 5060 Ti 16GB vs Colab L4 24GB tuning & version roadmap (English & Chinese)
-- [`orchestrator/qwen4_orchestrator.py`](orchestrator/qwen4_orchestrator.py) & [`orchestrator/README.md`](orchestrator/README.md) — Pure-stdlib Colab L4 / hybrid orchestrator + `deploy/systemd/` timers
-- [`scripts/windows/llm_ctl.py`](scripts/windows/llm_ctl.py) & [`scripts/windows/game-mode.example.ps1`](scripts/windows/game-mode.example.ps1) — Optional Windows GPU yield daemon for shared gaming/desktop hosts
+- [`docs/basalt-tuning-cheatsheet.en.md`](docs/basalt-tuning-cheatsheet.en.md) / [`docs/basalt-tuning-cheatsheet.md`](docs/basalt-tuning-cheatsheet.md) — Side-by-side RTX 5060 Ti 16GB (Linux & Windows) vs Colab L4 24GB tuning & version roadmap (English & Chinese)
+- [`docs/proxmox-linux-gpu-handoff.en.md`](docs/proxmox-linux-gpu-handoff.en.md) / [`docs/proxmox-linux-gpu-handoff.md`](docs/proxmox-linux-gpu-handoff.md) — Proxmox VE automatic single-GPU handoff between a headless Linux Basalt VM and a Windows 11 gaming VM, with webhook alerts
+- [`orchestrator/qwen4_orchestrator.py`](orchestrator/qwen4_orchestrator.py) & [`orchestrator/README.md`](orchestrator/README.md) — Pure-stdlib Colab L4 / hybrid / headless-Linux orchestrator + `deploy/systemd/` units
+- [`scripts/proxmox/pve_gpu_handoff.py`](scripts/proxmox/pve_gpu_handoff.py) & [`scripts/proxmox/switch-gpu.sh`](scripts/proxmox/switch-gpu.sh) — Proxmox VE hookscript handoff engine & CLI
+- [`scripts/windows/llm_ctl.py`](scripts/windows/llm_ctl.py) & [`scripts/windows/game-mode.example.ps1`](scripts/windows/game-mode.example.ps1) — Optional Windows GPU yield daemon for single-VM Windows gaming hosts
 
 ```sh
 # Run unit tests

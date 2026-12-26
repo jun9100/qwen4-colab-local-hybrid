@@ -41,11 +41,12 @@ Side-by-side verified parameters and upgrade guidance for **Qwen4-35B-A3B NVFP4*
   - `7cb30546`: separates Windows free physical RAM from commit charge in the memory guard
   - `b40cbbdb`: direct Tensor-Core NVFP4 `verify_attn` decode
 
-### Our Live VM Measurement (Win11 VM + RTX 5060 Ti 16 GB + `v0.11.0`)
-- Warm load: **`22.7s`** for `29.3 GiB` (`6,437 / 10,240` experts in 16 GB VRAM, `16.5 GiB` in RAM, `856 MiB` VRAM free)
-- Code + Chinese explanation (`1,024 tok`): **`253.2 tok/s`**, TTFT `0.28s`, DFlash 2 accept **`75%`** (`dl=4.89`), VRAM hit **`94.1%`**, `pcie=0.0%`
-- Structured JSON (`512 tok`, `reasoning-wrap-up: "bare"`): **`200.9 tok/s`**, TTFT `0.42s`, VRAM hit **`97.0%`**
-- Profile saved cleanly on unload: `81,940` bytes (`qwen4-5060ti.prof`)
+### Our Live VM Measurement (Same PVE Host: Win11 VM vs Headless Ubuntu 24.04 VM + RTX 5060 Ti 16 GB + `v0.11.0`)
+- **Windows 11 VM**: Warm load `22.7s` for `29.3 GiB` (`6,437 / 10,240` experts in 16 GB VRAM, `16.5 GiB` in RAM, `856 MiB` VRAM free); Python LRU **`253.2 tok/s`** (TTFT `0.28s`, DFlash 2 `75%`, `dl=4.89`, VRAM hit `94.1%`); structured JSON **`200.9 tok/s`** (TTFT `0.42s`, VRAM hit `97.0%`).
+- **Headless Ubuntu 24.04 VM (Recommended — eliminates WDDM overhead)**: Service reload **`16.5s`** for `41.9 GiB` (including `10.7 GiB` `ple-io=ram`; `cuda0=13.8 GiB` holds **`6,994 / 10,240`** experts — **`+557` more experts / `+1.0 GiB` VRAM** than Windows); Python LRU **`357.9 tok/s` (+41.4%)** (TTFT **`0.12s` (-57%)**, VRAM hit **`97.8%`**, `dl=4.99`); structured JSON `182.7 tok/s` (TTFT **`0.25s` (-40%)**, hit `96.4%`); `io_uring` vs `epoll` **`186.1 tok/s`** (TTFT **`0.15s`**, hit **`98.6%`**).
+  - *44 GiB Linux VM RAM note*: With `ple-io=ram`, model + OS uses `~34 GiB`, leaving `8.1 GiB` free (`~5.5–6 GiB` usable RAM conversation cache above Basalt's `2.5 GiB` floor). Switch to `ple-io: "direct"` + `ple-row-cache: 2097152` if you need `14–16 GiB` of RAM conversation cache.
+  - Pair with automatic Windows/Linux single-GPU handoff on Proxmox VE — see [`docs/proxmox-linux-gpu-handoff.en.md`](proxmox-linux-gpu-handoff.en.md).
+- Profile saved cleanly on unload/shutdown: `81,940` bytes (`qwen4-5060ti.prof`).
 
 ### Two Windows Upgrade Pitfalls
 1. **Missing `cublasLt64_13.dll`**: Official Windows release zips omit CUDA 13 cuBLAS DLLs. Copy `cublas64_13.dll` and `cublasLt64_13.dll` from your previous `bin\` (or NVIDIA CUDA 13 `libcublas` redist) into the new `bin\`, then run `uv sync --frozen --no-dev`.

@@ -173,6 +173,48 @@ class TestSchedulingAndSecurityHelpers(unittest.TestCase):
         self.assertFalse(orch.is_tunnel_pid_alive(999_999_999))
         self.assertFalse(orch.is_tunnel_pid_alive(None))
 
+    def test_headless_linux_local_mode_checks_basalt_health_without_llm_ctl(self):
+        cfg = {
+            "BASALT_URL": "http://192.0.2.20:8080",
+            "LLM_CTL_URL": "",
+        }
+        self.assertFalse(orch.local_ctl_configured(cfg))
+        orig_health = orch.local_basalt_health
+        try:
+            orch.local_basalt_health = lambda _cfg: (True, {"loaded": True, "max_context": 262144})
+            self.assertEqual(orch.local_availability_block_reason(cfg), (None, ""))
+
+            orch.local_basalt_health = lambda _cfg: (False, None)
+            blk, detail = orch.local_availability_block_reason(cfg)
+            self.assertEqual(blk, "linux_vm_unavailable")
+            self.assertIn("Windows", detail)
+        finally:
+            orch.local_basalt_health = orig_health
+
+    def test_cmd_switch_to_local_headless_unavailable_sets_backoff(self):
+        cfg = {
+            "BASALT_URL": "http://192.0.2.20:8080",
+            "LLM_CTL_URL": "",
+            "LOCAL_FAILURE_BACKOFF_MIN": "15",
+            "SUB2API_LOCAL_GPU_ID": "1",
+        }
+        state = {}
+        orig_health = orch.local_basalt_health
+        orig_alert = orch.send_dedup_local_alert
+        alerts = []
+        try:
+            orch.local_basalt_health = lambda _cfg: (False, None)
+            orch.send_dedup_local_alert = lambda _cfg, _st, ev, summary, details, dry_run=False: alerts.append((ev, details))
+            ok = orch.cmd_switch_to_local(cfg, state, dry_run=False)
+            self.assertFalse(ok)
+            self.assertGreater(state.get("local_backoff_until", 0), 0)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0][0], "qwen4.local_unreachable")
+            self.assertEqual(alerts[0][1].get("mode"), "headless-linux")
+        finally:
+            orch.local_basalt_health = orig_health
+            orch.send_dedup_local_alert = orig_alert
+
 
 if __name__ == "__main__":
     unittest.main()

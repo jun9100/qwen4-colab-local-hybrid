@@ -2,8 +2,9 @@
 
 This directory ships the sanitized, pure-stdlib Python runtime components used in our production **Qwen4-35B-A3B** hybrid setup:
 
-1. [`qwen4_orchestrator.py`](qwen4_orchestrator.py) — Runs on a low-power Linux/NAS host to manage a Google Colab L4 account pool, dual-slot SSH tunnels, off-peak rotation, learned expert-profile carry-over, Sub2API traffic handoffs, optional local GPU scheduling, and HMAC-SHA256 webhooks.
-2. [`../scripts/windows/llm_ctl.py`](../scripts/windows/llm_ctl.py) — Optional companion daemon for shared Windows desktop/gaming GPU hosts. Detects active games (by process path and VRAM threshold), honors quiet hours, and unloads Basalt on demand without fighting desktop usage.
+1. [`qwen4_orchestrator.py`](qwen4_orchestrator.py) — Runs on a low-power Linux/NAS host to manage a Google Colab L4 account pool, dual-slot SSH tunnels, off-peak rotation, learned expert-profile carry-over, Sub2API traffic handoffs, optional local GPU scheduling (both Windows `llm-ctl` mode and headless Linux VM mode when `LLM_CTL_URL=""`), and HMAC-SHA256 webhooks.
+2. [`../scripts/proxmox/pve_gpu_handoff.py`](../scripts/proxmox/pve_gpu_handoff.py) — Optional Proxmox VE hookscript engine that shares one physical GPU between a priority Windows 11 gaming VM and a headless Ubuntu Basalt VM with webhook alerts (recommended on Proxmox hosts instead of running Basalt inside Windows).
+3. [`../scripts/windows/llm_ctl.py`](../scripts/windows/llm_ctl.py) — Optional companion daemon for single-VM Windows desktop/gaming GPU hosts. Detects active games (by process path and VRAM threshold), honors quiet hours, and unloads Basalt on demand without fighting desktop usage.
 
 ---
 

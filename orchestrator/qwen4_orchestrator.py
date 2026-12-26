@@ -1192,6 +1192,25 @@ def local_basalt_health(cfg: dict[str, str]) -> tuple[bool, dict[str, Any] | Non
     return ok, data
 
 
+def local_ctl_configured(cfg: dict[str, str]) -> bool:
+    return bool((cfg.get("LLM_CTL_URL") or "").strip())
+
+
+def local_availability_block_reason(
+    cfg: dict[str, str],
+    *,
+    respect_game_window: bool = False,
+) -> tuple[str | None, str]:
+    """Check whether the local GPU backend is available (llm-ctl mode or headless Linux VM mode)."""
+    if local_ctl_configured(cfg):
+        ctl_code, ctl_data, _ = local_ctl_status(cfg)
+        return local_ctl_block_reason(ctl_code, ctl_data, respect_game_window=respect_game_window)
+    healthy, _ = local_basalt_health(cfg)
+    if healthy:
+        return None, ""
+    return "linux_vm_unavailable", "headless Linux Basalt unavailable (Windows VM may hold GPU)"
+
+
 def slot_port(cfg: dict[str, str], slot: str) -> int:
     return cfg_int(cfg, "SLOT_A_PORT", 18001) if slot == "a" else cfg_int(cfg, "SLOT_B_PORT", 18002)
 
@@ -2389,8 +2408,8 @@ def cmd_switch_to_local(
     until_str = until_dt.strftime("%Y-%m-%dT%H:%M")
 
     backoff_sec = cfg_float(cfg, "LOCAL_FAILURE_BACKOFF_MIN", 30.0) * 60.0
-    code, ctl_data, _ = local_ctl_status(cfg)
-    if not dry_run:
+    if not dry_run and local_ctl_configured(cfg):
+        code, ctl_data, _ = local_ctl_status(cfg)
         blk, detail = local_ctl_block_reason(
             code,
             ctl_data,
@@ -2448,7 +2467,17 @@ def cmd_switch_to_local(
         if not healthy:
             ctl_base = cfg.get("LLM_CTL_URL", "").rstrip("/")
             if not ctl_base:
-                log("LLM_CTL_URL not set; cannot wake local GPU")
+                backoff_min = cfg_float(cfg, "LOCAL_FAILURE_BACKOFF_MIN", 30.0)
+                state["local_backoff_until"] = now_ts() + backoff_sec
+                log(f"Local GPU (headless Linux VM) unavailable (Windows VM may hold GPU); backing off for {backoff_min:g}m")
+                send_dedup_local_alert(
+                    cfg,
+                    state,
+                    "qwen4.local_unreachable",
+                    f"本地独显 (Linux VM) 当前不可用（可能 Windows 正在占用显卡或加载中），冷却 {backoff_min:g} 分钟并继续使用 Colab。",
+                    {"mode": "headless-linux", "backoff_min": backoff_min},
+                    dry_run=dry_run,
+                )
                 return False
             log(f"Waking local GPU via llm-ctl until {until_str}")
             sc, _, sraw = http_json(
@@ -3073,8 +3102,7 @@ def _maybe_daytime_fallback_local(
 ) -> bool:
     if dry_run or not cfg_bool(cfg, "DAYTIME_LOCAL_FALLBACK", True):
         return False
-    ctl_code, ctl_data, _ = local_ctl_status(cfg)
-    blk, detail = local_ctl_block_reason(ctl_code, ctl_data, respect_game_window=True)
+    blk, detail = local_availability_block_reason(cfg, respect_game_window=True)
     if blk is not None:
         log(f"Daytime fallback to local GPU skipped ({blk}: {detail})")
         return False
@@ -3188,8 +3216,11 @@ def cmd_reconcile(
                         allow_local_fallback=False,
                     )
         elif not dry_run:
-            ctl_code, ctl_data, _ = local_ctl_status(cfg)
-            blk, blk_detail = local_ctl_block_reason(ctl_code, ctl_data, respect_game_window=False)
+            if local_ctl_configured(cfg):
+                ctl_code, ctl_data, _ = local_ctl_status(cfg)
+                blk, blk_detail = local_ctl_block_reason(ctl_code, ctl_data, respect_game_window=False)
+            else:
+                blk, blk_detail = None, ""
             if blk in ("game", "manual_local_stop"):
                 log(f"Local GPU requested yield ({blk}: {blk_detail}); switching immediately to Colab")
                 send_webhook(
@@ -3221,9 +3252,8 @@ def cmd_reconcile(
     else:
         fallback_retry_at = float(state.get("daytime_fallback_retry_at") or 0.0)
         if active_backend == "local" and not dry_run and fallback_retry_at > now_ts():
-            ctl_code, ctl_data, _ = local_ctl_status(cfg)
-            blk, blk_detail = local_ctl_block_reason(ctl_code, ctl_data, respect_game_window=True)
-            if blk is not None or not local_basalt_health(cfg)[0]:
+            blk, blk_detail = local_availability_block_reason(cfg, respect_game_window=True)
+            if blk is not None or (local_ctl_configured(cfg) and not local_basalt_health(cfg)[0]):
                 log(f"Daytime local fallback interrupted ({blk or 'basalt_unhealthy'}: {blk_detail}); retrying Colab")
                 state["daytime_fallback_retry_at"] = 0.0
                 cmd_switch_to_colab(cfg, state, dry_run=dry_run, state_path=state_path)
@@ -3246,9 +3276,8 @@ def cmd_reconcile(
                         recovered = True
                     elif target_reason == "schedule:colab":
                         if active_backend == "local":
-                            ctl_code, ctl_data, _ = local_ctl_status(cfg)
-                            blk, _ = local_ctl_block_reason(ctl_code, ctl_data, respect_game_window=True)
-                            if blk is None and local_basalt_health(cfg)[0]:
+                            blk, _ = local_availability_block_reason(cfg, respect_game_window=True)
+                            if blk is None and (not local_ctl_configured(cfg) or local_basalt_health(cfg)[0]):
                                 retry_min = cfg_float(cfg, "DAYTIME_FALLBACK_RETRY_MIN", 30.0)
                                 state["daytime_fallback_retry_at"] = now_ts() + retry_min * 60.0
                                 log(f"Colab still unavailable; extending daytime local GPU fallback by {retry_min:g}m")
@@ -3325,7 +3354,8 @@ def cmd_status(cfg: dict[str, str], state: dict[str, Any]) -> int:
     em_retry_at = float(state.get("emergency_fallback_retry_at") or 0.0)
     started = state.get("shift_started_at")
     elapsed_h = round((now_ts() - float(started)) / 3600.0, 2) if started else None
-    code, ctl, _ = local_ctl_status(cfg)
+    code, ctl, _ = local_ctl_status(cfg) if local_ctl_configured(cfg) else (0, None, "headless-linux")
+    local_healthy, local_health_data = local_basalt_health(cfg)
     raw_proxy = cfg.get("LOCAL_PROXY", "").strip()
     resolved_proxy = ""
     if raw_proxy:
@@ -3381,6 +3411,10 @@ def cmd_status(cfg: dict[str, str], state: dict[str, Any]) -> int:
             min_cu=cfg_float(cfg, "MIN_CU_THRESHOLD", 25.0),
             priority_accounts=priority_account_ids_from(cfg),
         ),
+        "local_mode": "llm-ctl" if local_ctl_configured(cfg) else "headless-linux",
+        "local_basalt_url": cfg.get("BASALT_URL", "").strip() or None,
+        "local_basalt_healthy": local_healthy,
+        "local_basalt_max_context": (local_health_data or {}).get("max_context") if isinstance(local_health_data, dict) else None,
         "llm_ctl_http": code,
         "llm_ctl_status": ctl,
         "accounts": {acc_id: state["accounts"].get(acc_id, {}) for acc_id in account_ids_from(cfg)},

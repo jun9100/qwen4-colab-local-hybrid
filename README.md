@@ -29,8 +29,8 @@ flowchart LR
 | 方案 | 适用人群 | 推荐引擎 | 必读文档与模板 |
 | :--- | :--- | :--- | :--- |
 | **方案 A：纯 Colab L4 多账号池** | 无本地独显 / 外出长期关机 / 不想开高功耗台式机 | [`Basalt-Ada`](https://github.com/KurrynDev13/Basalt-Ada) (`NVFP4` + `dflash2` + `kv=nvfp4`) | [完整部署指南](docs/deployment-and-tuning-guide.md)（第二、三、六章） · [L4 配置模板](configs/basalt-colab-l4-24gb.example.json) · [Colab 启动脚本](scripts/colab/bootstrap-basalt-ada.example.sh) |
-| **方案 B：纯本地独显（16GB / 24GB+）** | 已有 RTX 5060 Ti 16GB / 4090 / 5090 等独显 | [`Basalt v0.11.0`](https://github.com/jesdga95/basalt)（Blackwell）或 `Basalt-Ada`（Ada） | [Basalt 专项调优速查](docs/basalt-tuning-cheatsheet.md) · [5060 Ti 配置模板](configs/basalt-rtx5060ti-16gb.example.json) · [Windows 避坑脚本](scripts/windows/disable-wddm-idle-throttle.ps1) |
-| **方案 C：混合调度（Colab + 本地独显）** | 白天桌面办公/玩游戏，夜间用本地独显降成本、提速度 | 双端统一 `Basalt` 系列 + 编排器 + `llm-ctl` | [完整部署指南](docs/deployment-and-tuning-guide.md)（全章） · [编排器配置模板](configs/orchestrator.env.example) · [游戏让卡配置](scripts/windows/llm-ctl.example.json) |
+| **方案 B：纯本地独显（16GB / 24GB+）** | 已有 RTX 5060 Ti 16GB / 4090 / 5090 等独显 | [`Basalt v0.11.0`](https://github.com/jesdga95/basalt)（Blackwell）或 `Basalt-Ada`（Ada） | [Basalt 专项调优速查](docs/basalt-tuning-cheatsheet.md) · [Linux 无头配置](configs/basalt-rtx5060ti-16gb-linux.example.json) · [Windows 配置](configs/basalt-rtx5060ti-16gb.example.json) |
+| **方案 C：混合调度（Colab + 本地独显）** | 白天桌面/玩游戏，空闲/夜间用本地独显降成本、提速度 | 双端统一 `Basalt` + 编排器 + PVE 自动切卡钩子或 `llm-ctl` | [完整部署指南](docs/deployment-and-tuning-guide.md) · [PVE 单卡双机自动交接指南](docs/proxmox-linux-gpu-handoff.md) · [编排器配置模板](configs/orchestrator.env.example) |
 
 ---
 
@@ -44,11 +44,18 @@ flowchart LR
 | `seppia v0.8.2` (`UD-IQ4_XS`, `int8 KV`) | `131K × 2` | `21.3G / 30.8G` | `106.5 t/s` | `4.90s` | **`0% (失效)`** | 短请求阻塞 | 不推荐 |
 | **`Basalt-Ada v0.10.0-ada.2` (`NVFP4`, `kv=nvfp4`, `dflash2`)** | **`262K × 2`** | **`21.9G / 31.5G`** | **`97.8 t/s`** | **`6.50s`** | **`99.7%` (`0.18s`)** | **`175 t/s`** | **L4 首选主力** |
 
-### 2. 本地 RTX 5060 Ti 16GB 实测（Windows 11 虚拟机，`Basalt v0.11.0`，`NVFP4` + `kv=nvfp4` + `262K × 2`）
+### 2. 本地 RTX 5060 Ti 16GB 实测（`Basalt v0.11.0`，`NVFP4` + `kv=nvfp4` + `262K × 2`，Windows 11 VM vs 无头 Linux VM）
 
-- **热加载**：`22.7s` 加载 `29.3 GiB`（`6,437 / 10,240` 热专家驻留 16GB 显存 + `16.5 GiB` 冷专家在 RAM）
-- **实测生成速度**：中文代码生成 **`253.2 tok/s`**（TTFT `0.28s`，DFlash 2 接受率 `75%`，VRAM 命中率 `94.1%`，`pcie=0.0%`）；结构化 JSON **`200.9 tok/s`**（VRAM 命中率 **`97.0%`**）
-- **夜间多轮生产实测**（开启 `6 GiB 内存 + 16 GiB 磁盘` 对话缓存）：平均耗时 `3.43s`，P50 `1.27s`，P50 TTFT **`0.08s`**
+| 指标 | Windows 11 VM (`v0.11.0`) | **无头 Ubuntu 24.04 VM (`v0.11.0`)** | 差异 |
+| :--- | :--- | :--- | :--- |
+| 服务重载耗时 | `22.7s`（`29.3 GiB`） | **`16.5s`**（`41.9 GiB`，含 `ple-io=ram`） | 快 `6.2s`；冷启整机到就绪 `~51–54s` |
+| 常驻显存专家数 | `6,437 / 10,240`（`10,864 MiB`） | **`6,994 / 10,240`**（`11,804 MiB`） | 去掉 WDDM，**`+557` 专家 / `+1.0 GiB` 显存** |
+| Python LRU 代码 (`1024 tok`) | `253.2 tok/s` / TTFT `0.28s` / 命中 `94.1%` | **`357.9 tok/s` (+41.4%)** / TTFT **`0.12s` (-57%)** / 命中 **`97.8%`** | DFlash 2 接受率 `77.0%`，`pcie=0.0%` |
+| 结构化 JSON (`512 tok`) | `200.9 tok/s` / TTFT `0.42s` / 命中 `97.0%` | `182.7 tok/s` / TTFT **`0.25s` (-40%)** / 命中 `96.4%` | `T=0.2` 采样草稿接受波动，TTFT 降 40% |
+| `io_uring` vs `epoll` (`1024 tok`) | *(未测)* | **`186.1 tok/s`** / TTFT **`0.15s`** / 命中 **`98.6%`** | `pcie=0.0%` |
+
+- **Proxmox VE 单卡双机全自动交接**：在同一台 PVE 上把 RTX 5060 Ti 同时配置给 Windows 11 与无头 Linux VM，借助 [`scripts/proxmox/pve_gpu_handoff.py`](scripts/proxmox/pve_gpu_handoff.py) 钩子实现 **Windows 开机 `5.5s` 自动优雅停 Linux 让卡、Windows 关机 `52.5s` 自动交还并加载就绪、事件自动推 Webhook**（详见 [PVE 单卡双机自动交接指南](docs/proxmox-linux-gpu-handoff.md)）。
+- **夜间多轮生产实测**（Windows `6 GiB 内存 + 16 GiB 磁盘` 对话缓存）：平均耗时 `3.43s`，P50 `1.27s`，P50 TTFT **`0.08s`**。
 
 ### 3. 十大高价值避坑总结（每一条都踩过真坑）
 
@@ -75,23 +82,32 @@ flowchart LR
 │   ├── deployment-and-tuning-guide.md               # 完整生产部署、排班、容灾与排错手册（中文）
 │   ├── deployment-and-tuning-guide.en.md            # Full deployment & tuning handbook (English)
 │   ├── basalt-tuning-cheatsheet.md                  # Basalt v0.11.0 & Basalt-Ada 专项调优速查（中文）
-│   └── basalt-tuning-cheatsheet.en.md               # Basalt tuning cheatsheet (English)
+│   ├── basalt-tuning-cheatsheet.en.md               # Basalt tuning cheatsheet (English)
+│   ├── proxmox-linux-gpu-handoff.md                 # PVE 单卡双机（无头 Linux ↔ Win11）自动交接指南（中文）
+│   └── proxmox-linux-gpu-handoff.en.md              # Proxmox VE auto GPU handoff guide (English)
 ├── orchestrator/
-│   ├── qwen4_orchestrator.py                        # 脱敏版纯标准库混合/纯 Colab 编排器
-│   └── README.md                                    # 编排器与 Windows 让卡守护部署与测试指南
+│   ├── qwen4_orchestrator.py                        # 脱敏版纯标准库混合/纯 Colab/无头 Linux 编排器
+│   └── README.md                                    # 编排器与本地让卡模式部署与测试指南
 ├── deploy/systemd/
+│   ├── basalt-qwen4.service.example                 # 无头 Linux GPU VM 的 Basalt systemd 服务模板
 │   ├── qwen4-orchestrator-reconcile.service         # 1 分钟热巡检与切换单元（TimeoutStartSec=1800）
 │   ├── qwen4-orchestrator-reconcile.timer
 │   ├── qwen4-orchestrator-audit.service             # 每日 09:00 / 21:00 账号审计与僵尸清理
 │   └── qwen4-orchestrator-audit.timer
 ├── configs/
-│   ├── basalt-rtx5060ti-16gb.example.json           # RTX 5060 Ti 16GB (Basalt v0.11.0) 配置模板
+│   ├── basalt-rtx5060ti-16gb-linux.example.json     # RTX 5060 Ti 16GB 无头 Linux (Basalt v0.11.0) 模板
+│   ├── basalt-rtx5060ti-16gb.example.json           # RTX 5060 Ti 16GB Windows (Basalt v0.11.0) 模板
 │   ├── basalt-colab-l4-24gb.example.json            # Colab L4 24GB (Basalt-Ada) 配置模板
 │   ├── orchestrator.env.example                     # 纯 Colab / 混合调度编排器环境变量模板
 │   └── sing-box-urltest.example.json                # 低延迟防抖代理分组模板（可选）
 ├── scripts/
 │   ├── colab/
 │   │   └── bootstrap-basalt-ada.example.sh          # Colab L4 独立启动脚本模板
+│   ├── proxmox/
+│   │   ├── pve_gpu_handoff.py                       # PVE 单卡双机互斥热交接 + Webhook 引擎
+│   │   ├── gpu-handoff-hook.sh                      # Proxmox hookscript 包装器
+│   │   ├── switch-gpu.sh                            # 手动切换 / 暂停 / 状态查看伴随 CLI
+│   │   └── pve-gpu-handoff.env.example              # 脱敏环境变量模板
 │   └── windows/
 │       ├── llm_ctl.py                               # Windows 桌面/游戏共存显卡让渡守护进程
 │       ├── llm-ctl.example.json                     # llm_ctl 配置模板
@@ -99,7 +115,8 @@ flowchart LR
 │       ├── game-mode.example.ps1                    # 桌面一键让卡（游戏模式）脚本
 │       └── disable-wddm-idle-throttle.ps1           # 关闭 Windows 熄屏 WDDM 降频脚本
 └── tests/
-    ├── test_orchestrator.py                         # 编排器单测（热度表校验、启动脚本、Webhook 签名等）
+    ├── test_orchestrator.py                         # 编排器单测（热度表校验、无头模式、启动脚本、Webhook 签名等）
+    ├── test_pve_gpu_handoff.py                      # PVE 单卡交接单测（防抢占、重启/锁保护、实机环回 Webhook）
     └── test_llm_ctl.py                              # llm_ctl 单测（游戏检测、周末免打扰与决策优先级）
 ```
 
