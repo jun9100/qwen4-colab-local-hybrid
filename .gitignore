@@ -1,0 +1,16 @@
+# Secrets & runtime state (never commit)
+*.env
+!*.env.example
+*secret*
+*token*
+*apikey*
+*credentials*
+*.prof
+*.log
+*.basalt
+*.gguf
+orchestrator-state.json
+.DS_Store
+__pycache__/
+*.pyc
+.venv/

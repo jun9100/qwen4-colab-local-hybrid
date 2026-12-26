@@ -1,0 +1,45 @@
+{
+  "basalt_url": "http://127.0.0.1:8080",
+  "basalt_key_file": "D:\\llm\\secret\\apikey.txt",
+  "token_file": "D:\\llm\\secret\\ctltoken.txt",
+  "basalt_task": "BasaltServer",
+  "model": "qwen4",
+  "listen_host": "0.0.0.0",
+  "listen_port": 8081,
+  "interval_seconds": 30,
+  "drain_seconds": 120,
+  "game_cooldown_min": 10,
+  "vram_game_threshold_mib": 2048,
+  "game_windows": [
+    {
+      "start_day": "fri",
+      "start": "17:00",
+      "end_day": "sun",
+      "end": "23:00"
+    }
+  ],
+  "game_path_patterns": [
+    "\\steamapps\\common\\",
+    "\\epic games\\",
+    "\\wegame\\",
+    "\\riot games\\",
+    "\\xboxgames\\",
+    "\\battle.net\\"
+  ],
+  "game_process_names": [],
+  "ignore_process_names": [
+    "basalt",
+    "basalt-vision",
+    "python",
+    "pythonw",
+    "steam",
+    "steamwebhelper",
+    "steamservice",
+    "epicgameslauncher",
+    "dwm",
+    "explorer",
+    "msedgewebview2",
+    "nvidia-smi"
+  ],
+  "webhook_url": ""
+}

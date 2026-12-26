@@ -1,0 +1,101 @@
+# Qwen4-35B-A3B 自托管部署与调优实战指南（Colab L4 + 本地独显混合架构）
+
+[English](README.en.md) · **简体中文**
+
+> 一套在真实多 Agent 生产环境（`256K` 长上下文、多模态视觉、高频并发与前缀复用）中持续打磨与压测的 **Qwen4-35B-A3B** 自托管经验合集。
+> 不同用户的硬件条件各不相同——**不是每个人都有 RTX 5060 Ti 16GB 或常开的本地独显**——因此本仓库按**模块化、差异化拓扑**组织，涵盖 **纯 Colab L4 账号池**、**纯本地独显（16GB/24GB+）**、以及 **Colab + 本地独显混合热切换** 三条路线，附带脱敏配置模板与开箱即用脚本。
+
+---
+
+## 核心架构
+
+采用 **「统一网关层 + 可插拔算力后端」**：上层业务只对接单一 OpenAI / Anthropic 兼容网关（示例使用 `Sub2API`），底层按需挂载 Google Colab L4 账号池、本地独显或应急 API，实现零中断热切换。
+
+```mermaid
+flowchart LR
+    C["上层业务 / 多 Agent 客户端<br/>(统一调用 model: qwen4)"] --> G["统一网关 (如 Sub2API)<br/>并发准入: 账号 >=30 / 用户 >=32"]
+    G -. "方案 A / C" .-> O["编排器 (低配 Linux / NAS)<br/>错峰换班 + 隧道自愈 + 僵尸清理"]
+    O -. "热接力双槽 (SSH 隧道)" .-> SA["Colab L4 slot-a (:18001)<br/>Basalt-Ada NVFP4 262K"]
+    O -. "热接力双槽 (SSH 隧道)" .-> SB["Colab L4 slot-b (:18002)<br/>Basalt-Ada NVFP4 262K"]
+    G -. "方案 B / C" .-> L["本地独显节点 (可选)<br/>Basalt v0.11.0 NVFP4 262K"]
+    L -. "仅桌面/游戏共用机" .-> D["显卡让渡守护 llm-ctl<br/>(游戏检测 / 一键让卡)"]
+    G -. "可选兜底" .-> F["第 5 层按量应急 API<br/>(平时禁用, 断卡自动接管)"]
+```
+
+---
+
+## 按你的硬件选路线
+
+| 方案 | 适用人群 | 推荐引擎 | 必读文档与模板 |
+| :--- | :--- | :--- | :--- |
+| **方案 A：纯 Colab L4 多账号池** | 无本地独显 / 外出长期关机 / 不想开高功耗台式机 | [`Basalt-Ada`](https://github.com/KurrynDev13/Basalt-Ada) (`NVFP4` + `dflash2` + `kv=nvfp4`) | [完整部署指南](docs/deployment-and-tuning-guide.md)（第二、三、六章） · [L4 配置模板](configs/basalt-colab-l4-24gb.example.json) · [Colab 启动脚本](scripts/colab/bootstrap-basalt-ada.example.sh) |
+| **方案 B：纯本地独显（16GB / 24GB+）** | 已有 RTX 5060 Ti 16GB / 4090 / 5090 等独显 | [`Basalt v0.11.0`](https://github.com/jesdga95/basalt)（Blackwell）或 `Basalt-Ada`（Ada） | [Basalt 专项调优速查](docs/basalt-tuning-cheatsheet.md) · [5060 Ti 配置模板](configs/basalt-rtx5060ti-16gb.example.json) · [Windows 避坑脚本](scripts/windows/disable-wddm-idle-throttle.ps1) |
+| **方案 C：混合调度（Colab + 本地独显）** | 白天桌面办公/玩游戏，夜间用本地独显降成本、提速度 | 双端统一 `Basalt` 系列 + 编排器 + `llm-ctl` | [完整部署指南](docs/deployment-and-tuning-guide.md)（全章） · [编排器配置模板](configs/orchestrator.env.example) · [游戏让卡配置](scripts/windows/llm-ctl.example.json) |
+
+---
+
+## 核心实测成绩与关键发现
+
+### 1. 同卡引擎横评（NVIDIA L4 24GB / Ubuntu 24.04 / CUDA 13.0）
+
+| 引擎与核心配置 | 上下文 × 槽位 | 显存 / 内存 | 单路解码 | 27.2K 冷预填充 | 热前缀复用 (TTFT) | 双路并发总吞吐 | 生产推荐 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `llama.cpp b13604` (`UD-IQ3_S`, `q4_0 KV`, `draft-mtp`) | `131K × 2` | `20.7G / 5.9G` | `64.5 t/s` | `13.88s` | `99.9%` (`0.27s`) | `111.6 t/s` | 一键回退引擎 |
+| `seppia v0.8.2` (`UD-IQ4_XS`, `int8 KV`) | `131K × 2` | `21.3G / 30.8G` | `106.5 t/s` | `4.90s` | **`0% (失效)`** | 短请求阻塞 | 不推荐 |
+| **`Basalt-Ada v0.10.0-ada.2` (`NVFP4`, `kv=nvfp4`, `dflash2`)** | **`262K × 2`** | **`21.9G / 31.5G`** | **`97.8 t/s`** | **`6.50s`** | **`99.7%` (`0.18s`)** | **`175 t/s`** | **L4 首选主力** |
+
+### 2. 本地 RTX 5060 Ti 16GB 实测（Windows 11 虚拟机，`Basalt v0.11.0`，`NVFP4` + `kv=nvfp4` + `262K × 2`）
+
+- **热加载**：`22.7s` 加载 `29.3 GiB`（`6,437 / 10,240` 热专家驻留 16GB 显存 + `16.5 GiB` 冷专家在 RAM）
+- **实测生成速度**：中文代码生成 **`253.2 tok/s`**（TTFT `0.28s`，DFlash 2 接受率 `75%`，VRAM 命中率 `94.1%`，`pcie=0.0%`）；结构化 JSON **`200.9 tok/s`**（VRAM 命中率 **`97.0%`**）
+- **夜间多轮生产实测**（开启 `6 GiB 内存 + 16 GiB 磁盘` 对话缓存）：平均耗时 `3.43s`，P50 `1.27s`，P50 TTFT **`0.08s`**
+
+### 3. 十大高价值避坑总结（每一条都踩过真坑）
+
+1. **Colab L4 内存红线**：L4 虚拟机仅 `53 GiB` 内存且无 swap，**`conversation-cache-mib` 严禁超过 `16384`**（否则缓存满载后 OOM 强杀）；扩容应通过收紧上层客户端自动摘要阈值至 `128K`（保留 `256K` 硬上限）实现。
+2. **多并发缓存“死亡螺旋”**：高并发必须用 `conversation-cache-eviction: "lru"` + `min-tokens: 8192` + `slots: 16~24`，避免 `"value"` 淘汰模式下旧快照反复踢掉最新 100K+ 长对话。
+3. **Windows 熄屏触发 WDDM 隐性掉速 ~7%**：即使开了高性能电源计划，显示器超时关闭（默认 AC `900s`）也会让 WDDM 降速；运行 [`scripts/windows/disable-wddm-idle-throttle.ps1`](scripts/windows/disable-wddm-idle-throttle.ps1) 设 `VIDEOIDLE=0` 即可根治。
+4. **虚拟化主机 `pool-workers` 对齐物理核**：当 VM vCPU > 宿主机物理核数时，务必设置 `"pool-workers": <物理核数 - 1>`，避免超线程 AVX-2 抢占把宿主机内核态拉到 `40%+`。
+5. **专家热度表持久化与跨班接力（`expert-profile-save`）**：本地 16GB 卡配置落盘 `.prof`（仅 `81,940` 字节）让休眠唤醒免重学；Colab L4（`94.5%` 专家在 VRAM）可在换班停机前 25s 限时压缩回收 `.prof`、下一班启动时嵌入预埋。
+6. **防小 `max_tokens` 收口拖慢与失控输出**：配置 `reasoning-budget-tokens: 8192` + **`reasoning-wrap-up: "bare"`** + `thinking-max-codeblocks: 8` + `fit-max-tokens: true`，并在 **`server` 块**配置 `force-call-on-reopen: true`。
+7. **Colab 12 小时强杀与晚高峰 `503` 错峰破局**：6 个独立海外出口 IP（跨 GCP / Oracle 两家云商 ASN、覆盖 US/TW/HK/JP/SG）并行对照实测 **6/6 均报 `503`**，证实非同 IP 或地区限流，而是集群级午后/晚高峰缺卡；最佳实践是**在 `12:00` 午休闲时提前热接力锁卡**（罩住至 `23:05`），配合 `MIN_CU_THRESHOLD=32`（大于单班 `11.2h × 2.73 = 30.6 CU` 耗量）+ 2 次 `503` 熔断 + 可选第 5 层应急 API 兜底。
+8. **区分网关并发与显卡槽位**：GPU 端保持 `max-running=2`，网关（Sub2API）账号并发应设为 `≥ 突发 Bot 总数`（如 `30`），让超出请求进入 Basalt 内置 FIFO 队列平滑消化。
+9. **`Basalt /health` 陷阱**：模型加载期间 `/health` 也会返回 HTTP `200`（`loaded: false`），健康探活必须解析 JSON 检查 `loaded == true and not paused`。
+10. **版本选择建议**：Blackwell（RTX 5060 Ti 等）推荐直接用 **`Basalt v0.11.0`**（升级记得从旧版补齐 `cublas64_13.dll` / `cublasLt64_13.dll`）；Ada（Colab L4）当前主力建议稳在 **`Basalt-Ada v0.10.0-ada.2`**，等待 `v0.11.0-ada.3` 收编 L2 预取（`#205`）、INT8 Tensor Core prefill（`#206`）并确认紧显存问题（`#200`）后再升。
+
+---
+
+## 仓库目录
+
+```text
+.
+├── README.md                                  # 中文总览（本文件）
+├── README.en.md                               # English overview
+├── docs/
+│   ├── deployment-and-tuning-guide.md         # 完整生产部署、排班、容灾与排错手册
+│   └── basalt-tuning-cheatsheet.md            # Basalt v0.11.0 & Basalt-Ada 专项调优速查
+├── configs/
+│   ├── basalt-rtx5060ti-16gb.example.json     # RTX 5060 Ti 16GB (Basalt v0.11.0) 配置模板
+│   ├── basalt-colab-l4-24gb.example.json      # Colab L4 24GB (Basalt-Ada) 配置模板
+│   ├── orchestrator.env.example               # 纯 Colab / 混合调度编排器环境变量模板
+│   └── sing-box-urltest.example.json          # 低延迟防抖代理分组模板（可选）
+└── scripts/
+    ├── colab/
+    │   └── bootstrap-basalt-ada.example.sh    # Colab L4 独立启动脚本模板
+    └── windows/
+        ├── start-basalt.example.ps1           # Windows Basalt v0.11.0 启动脚本模板
+        ├── disable-wddm-idle-throttle.ps1     # 关闭 Windows 熄屏 WDDM 降频脚本
+        └── llm-ctl.example.json               # 桌面/游戏共存显卡让渡配置模板
+```
+
+---
+
+## 安全与免责声明
+
+- 本仓库**仅包含原创文档、实测经验、脱敏配置模板与示例脚本**，不包含任何模型权重、官方闭源二进制文件、个人账号凭据或真实内网配置。
+- 使用 Google Colab 与第三方 API 时请自行遵守对应平台服务条款与额度政策；请勿将包含真实 API Key、Token 或凭据的文件提交到任何公开仓库。
+- 鸣谢上游开源推理引擎 [`jesdga95/basalt`](https://github.com/jesdga95/basalt)、[`KurrynDev13/Basalt-Ada`](https://github.com/KurrynDev13/Basalt-Ada) 与 [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)。
+
+## License
+
+[MIT](LICENSE)

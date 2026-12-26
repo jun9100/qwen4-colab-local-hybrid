@@ -1,0 +1,14 @@
+{
+  "type": "urltest",
+  "tag": "ai-google-stable",
+  "outbounds": [
+    "NODE_APAC_DIRECT_PRIMARY",
+    "NODE_APAC_DIRECT_BACKUP_1",
+    "NODE_APAC_DIRECT_BACKUP_2"
+  ],
+  "url": "https://www.gstatic.com/generate_204",
+  "interval": "15m",
+  "tolerance": 200,
+  "idle_timeout": "30m",
+  "interrupt_exist_connections": false
+}

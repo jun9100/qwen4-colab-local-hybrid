@@ -1,0 +1,30 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/content/model-basalt/Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "qwen4",
+      "gpu": 0,
+      "kv": "nvfp4",
+      "max-context": 262144,
+      "max-running": 2,
+      "drafter": "dflash2",
+      "ple-io": "ram",
+      "vision": "dynamic",
+      "expert-profile-save": "/content/qwen4-l4.prof",
+      "conversation-cache-mib": 16384,
+      "conversation-cache-slots": 24,
+      "conversation-cache-min-tokens": 8192,
+      "conversation-cache-eviction": "lru",
+      "reasoning-budget-tokens": 8192,
+      "reasoning-wrap-up": "bare",
+      "thinking-max-codeblocks": 8,
+      "fit-max-tokens": true
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 18080,
+    "force-call-on-reopen": true
+  }
+}
