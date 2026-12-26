@@ -69,23 +69,44 @@ flowchart LR
 
 ```text
 .
-├── README.md                                  # 中文总览（本文件）
-├── README.en.md                               # English overview
+├── README.md                                        # 中文总览（本文件）
+├── README.en.md                                     # English overview
 ├── docs/
-│   ├── deployment-and-tuning-guide.md         # 完整生产部署、排班、容灾与排错手册
-│   └── basalt-tuning-cheatsheet.md            # Basalt v0.11.0 & Basalt-Ada 专项调优速查
+│   ├── deployment-and-tuning-guide.md               # 完整生产部署、排班、容灾与排错手册（中文）
+│   ├── deployment-and-tuning-guide.en.md            # Full deployment & tuning handbook (English)
+│   ├── basalt-tuning-cheatsheet.md                  # Basalt v0.11.0 & Basalt-Ada 专项调优速查（中文）
+│   └── basalt-tuning-cheatsheet.en.md               # Basalt tuning cheatsheet (English)
+├── orchestrator/
+│   ├── qwen4_orchestrator.py                        # 脱敏版纯标准库混合/纯 Colab 编排器
+│   └── README.md                                    # 编排器与 Windows 让卡守护部署与测试指南
+├── deploy/systemd/
+│   ├── qwen4-orchestrator-reconcile.service         # 1 分钟热巡检与切换单元（TimeoutStartSec=1800）
+│   ├── qwen4-orchestrator-reconcile.timer
+│   ├── qwen4-orchestrator-audit.service             # 每日 09:00 / 21:00 账号审计与僵尸清理
+│   └── qwen4-orchestrator-audit.timer
 ├── configs/
-│   ├── basalt-rtx5060ti-16gb.example.json     # RTX 5060 Ti 16GB (Basalt v0.11.0) 配置模板
-│   ├── basalt-colab-l4-24gb.example.json      # Colab L4 24GB (Basalt-Ada) 配置模板
-│   ├── orchestrator.env.example               # 纯 Colab / 混合调度编排器环境变量模板
-│   └── sing-box-urltest.example.json          # 低延迟防抖代理分组模板（可选）
-└── scripts/
-    ├── colab/
-    │   └── bootstrap-basalt-ada.example.sh    # Colab L4 独立启动脚本模板
-    └── windows/
-        ├── start-basalt.example.ps1           # Windows Basalt v0.11.0 启动脚本模板
-        ├── disable-wddm-idle-throttle.ps1     # 关闭 Windows 熄屏 WDDM 降频脚本
-        └── llm-ctl.example.json               # 桌面/游戏共存显卡让渡配置模板
+│   ├── basalt-rtx5060ti-16gb.example.json           # RTX 5060 Ti 16GB (Basalt v0.11.0) 配置模板
+│   ├── basalt-colab-l4-24gb.example.json            # Colab L4 24GB (Basalt-Ada) 配置模板
+│   ├── orchestrator.env.example                     # 纯 Colab / 混合调度编排器环境变量模板
+│   └── sing-box-urltest.example.json                # 低延迟防抖代理分组模板（可选）
+├── scripts/
+│   ├── colab/
+│   │   └── bootstrap-basalt-ada.example.sh          # Colab L4 独立启动脚本模板
+│   └── windows/
+│       ├── llm_ctl.py                               # Windows 桌面/游戏共存显卡让渡守护进程
+│       ├── llm-ctl.example.json                     # llm_ctl 配置模板
+│       ├── start-basalt.example.ps1                 # Windows Basalt v0.11.0 启动脚本模板
+│       ├── game-mode.example.ps1                    # 桌面一键让卡（游戏模式）脚本
+│       └── disable-wddm-idle-throttle.ps1           # 关闭 Windows 熄屏 WDDM 降频脚本
+└── tests/
+    ├── test_orchestrator.py                         # 编排器单测（热度表校验、启动脚本、Webhook 签名等）
+    └── test_llm_ctl.py                              # llm_ctl 单测（游戏检测、周末免打扰与决策优先级）
+```
+
+## 运行单元测试
+
+```sh
+python3 -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ---

@@ -1,5 +1,7 @@
 # Basalt & Basalt-Ada 专项调优速查（RTX 5060 Ti 16GB vs Colab L4 24GB）
 
+[English](basalt-tuning-cheatsheet.en.md) · **简体中文**
+
 本文档聚焦 `Qwen4-35B-A3B NVFP4` 在两类最具代表性的性价比显卡上的实测参数对照与避坑要点：
 - **NVIDIA RTX 5060 Ti 16GB（Blackwell `sm_120`，Windows 11 / Linux）** → [`jesdga95/basalt`](https://github.com/jesdga95/basalt)
 - **NVIDIA L4 24GB（Ada Lovelace `sm_89`，Google Colab Ubuntu 24.04）** → [`KurrynDev13/Basalt-Ada`](https://github.com/KurrynDev13/Basalt-Ada)

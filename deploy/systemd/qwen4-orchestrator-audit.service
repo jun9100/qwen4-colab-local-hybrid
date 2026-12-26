@@ -1,0 +1,11 @@
+[Unit]
+Description=Qwen4 Colab pool audit (auth, CU balance, zombie session sweep)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/srv/colab-pool/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 /srv/colab-pool/qwen4_orchestrator.py --config /srv/colab-pool/config.env audit
+TimeoutStartSec=600
+NoNewPrivileges=true
