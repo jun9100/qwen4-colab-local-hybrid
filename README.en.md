@@ -69,10 +69,17 @@ flowchart LR
 
 ---
 
-## Documentation (Detailed Chinese Guides)
+## Documentation & Runtime Code
 
-- [`docs/deployment-and-tuning-guide.md`](docs/deployment-and-tuning-guide.md) — Full deployment, rotation, failover, proxy stability, and troubleshooting handbook (Chinese)
-- [`docs/basalt-tuning-cheatsheet.md`](docs/basalt-tuning-cheatsheet.md) — Side-by-side RTX 5060 Ti 16GB vs Colab L4 24GB tuning & version roadmap (Chinese)
+- [`docs/deployment-and-tuning-guide.en.md`](docs/deployment-and-tuning-guide.en.md) / [`docs/deployment-and-tuning-guide.md`](docs/deployment-and-tuning-guide.md) — Full deployment, off-peak rotation, failover, proxy stability, and troubleshooting handbook (English & Chinese)
+- [`docs/basalt-tuning-cheatsheet.en.md`](docs/basalt-tuning-cheatsheet.en.md) / [`docs/basalt-tuning-cheatsheet.md`](docs/basalt-tuning-cheatsheet.md) — Side-by-side RTX 5060 Ti 16GB vs Colab L4 24GB tuning & version roadmap (English & Chinese)
+- [`orchestrator/qwen4_orchestrator.py`](orchestrator/qwen4_orchestrator.py) & [`orchestrator/README.md`](orchestrator/README.md) — Pure-stdlib Colab L4 / hybrid orchestrator + `deploy/systemd/` timers
+- [`scripts/windows/llm_ctl.py`](scripts/windows/llm_ctl.py) & [`scripts/windows/game-mode.example.ps1`](scripts/windows/game-mode.example.ps1) — Optional Windows GPU yield daemon for shared gaming/desktop hosts
+
+```sh
+# Run unit tests
+python3 -B -m unittest discover -s tests -p "test_*.py" -v
+```
 
 ## Disclaimer & Credits
 

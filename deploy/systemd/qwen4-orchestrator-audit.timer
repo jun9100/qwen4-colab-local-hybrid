@@ -1,0 +1,9 @@
+[Unit]
+Description=Audit Colab account pool twice daily (09:00 and 21:00)
+
+[Timer]
+OnCalendar=*-*-* 09,21:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
