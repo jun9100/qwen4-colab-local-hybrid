@@ -94,6 +94,7 @@ sequenceDiagram
 1. 在 PVE 上创建 Linux VM（Q35 + OVMF + `cpu: host` + `balloon: 0` + `qemu-guest-agent` + `onboot: 0`，静态分配局域网 IP 与 `44 GiB` 内存，硬盘建议 `120–160 GiB`）。
 2. 在 VM 内安装 NVIDIA Open 驱动（如 `nvidia-driver-595-open`）、CUDA 13 cuBLAS（`libcublas-13-5`）与官方 Linux 版 `Basalt v0.11.0`。
 3. 放入模型包与配置：
+   - 创建运行目录：`sudo mkdir -p /opt/llm/logs /opt/llm/secret && sudo chmod 700 /opt/llm/secret`
    - 配置模板：[`configs/basalt-rtx5060ti-16gb-linux.example.json`](../configs/basalt-rtx5060ti-16gb-linux.example.json) → `/opt/llm/basalt_config.json`
    - 服务单元：[`deploy/systemd/basalt-qwen4.service.example`](../deploy/systemd/basalt-qwen4.service.example) → `/etc/systemd/system/basalt-qwen4.service`（内置 `ConditionPathExists=/dev/nvidia0` 和 `TimeoutStopSec=45`，无卡维护启动自动跳过、关机优雅保存 `.prof`）
    - 密钥文件：`/opt/llm/secret/apikey.txt`（`chmod 600`，注意不要带尾随 `\r\n`）。
@@ -101,8 +102,8 @@ sequenceDiagram
 ### 2. 在 PVE 宿主机安装自动交接套件
 
 ```sh
-# 1) 在 local 存储启用 snippets（若尚未开启）
-pvesm set local --content iso,vztmpl,backup,import,snippets
+# 1) 在 local 存储启用 snippets（请先用 cat /etc/pve/storage.cfg 查看原有 content，再追加 ,snippets；PVE < 8.2 去掉 import）
+pvesm set local --content iso,vztmpl,backup,snippets
 mkdir -p /var/lib/vz/snippets
 
 # 2) 安装核心引擎、钩子包装器、控制 CLI 与环境配置

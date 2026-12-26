@@ -176,9 +176,10 @@ class TestSchedulingAndSecurityHelpers(unittest.TestCase):
     def test_headless_linux_local_mode_checks_basalt_health_without_llm_ctl(self):
         cfg = {
             "BASALT_URL": "http://192.0.2.20:8080",
-            "LLM_CTL_URL": "",
+            "LLM_CTL_URL": "   ",
         }
         self.assertFalse(orch.local_ctl_configured(cfg))
+        self.assertEqual(orch.local_ctl_status(cfg)[0], 0)
         orig_health = orch.local_basalt_health
         try:
             orch.local_basalt_health = lambda _cfg: (True, {"loaded": True, "max_context": 262144})

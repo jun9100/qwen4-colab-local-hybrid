@@ -93,6 +93,7 @@ sequenceDiagram
 1. Create a Linux VM on PVE (`q35`, `ovmf`, `cpu: host`, `balloon: 0`, `qemu-guest-agent`, `onboot: 0`, static LAN IP, `44 GiB` RAM, `120–160 GiB` disk).
 2. Inside the VM, install the NVIDIA open driver (e.g. `nvidia-driver-595-open`), CUDA 13 cuBLAS (`libcublas-13-5`), and official Linux `Basalt v0.11.0`.
 3. Install config and `systemd` unit:
+   - Create runtime directories: `sudo mkdir -p /opt/llm/logs /opt/llm/secret && sudo chmod 700 /opt/llm/secret`
    - [`configs/basalt-rtx5060ti-16gb-linux.example.json`](../configs/basalt-rtx5060ti-16gb-linux.example.json) → `/opt/llm/basalt_config.json`
    - [`deploy/systemd/basalt-qwen4.service.example`](../deploy/systemd/basalt-qwen4.service.example) → `/etc/systemd/system/basalt-qwen4.service` (`ConditionPathExists=/dev/nvidia0` skips cleanly when booted without the GPU; `TimeoutStopSec=45` allows `.prof` flush on shutdown)
    - `/opt/llm/secret/apikey.txt` (`chmod 600`, no trailing `\r\n`).
@@ -100,8 +101,8 @@ sequenceDiagram
 ### Step 2: Install the Proxmox Handoff Kit on the PVE Host
 
 ```sh
-# 1) Enable snippets storage on `local` if not enabled
-pvesm set local --content iso,vztmpl,backup,import,snippets
+# 1) Enable snippets on `local` (inspect /etc/pve/storage.cfg first and append ,snippets to preserve existing types)
+pvesm set local --content iso,vztmpl,backup,snippets
 mkdir -p /var/lib/vz/snippets
 
 # 2) Install engine, hookscript wrapper, CLI, and config

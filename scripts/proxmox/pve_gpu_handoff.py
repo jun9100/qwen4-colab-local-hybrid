@@ -17,13 +17,13 @@ Lifecycle rules:
        paused/disabled: asynchronously start the Linux VM, wait for the
        inference service /health loaded=true, and send a webhook notification.
   4. Linux VM pre-start:
-       Refuse to start if the Windows VM is running, starting, or rebooting
-       (Windows always has priority).
+       Refuse to start if the Windows VM is running, starting, rebooting,
+       cleaning up, or holding a Proxmox lock (Windows always has priority).
 
 Configuration:
   Loaded from --config <path>, $PVE_GPU_HANDOFF_CONFIG, or
-  /etc/pve-gpu-handoff.env (chmod 600). All VM IDs, PCI addresses, URLs, and
-  webhook credentials are externalized; nothing sensitive is hardcoded.
+  /etc/pve-gpu-handoff.env (chmod 600). Fails closed if the config file is
+  missing or omits WIN_VMID, LINUX_VMID, or GPU_PCI_BASE.
 """
 
 from __future__ import annotations
@@ -48,6 +48,15 @@ from typing import Iterator
 
 DEFAULT_CONFIG_PATH = "/etc/pve-gpu-handoff.env"
 PCI_ADDR_RE = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}(\.[0-7])?$")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_WEBHOOK_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_DIRECT_LAN_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 @dataclass(frozen=True)
@@ -89,15 +98,29 @@ class HandoffConfig:
     extra_webhook_header_name: str
     extra_webhook_header_value: str
 
+    @property
+    def effective_lock_timeout_sec(self) -> int:
+        return max(
+            150,
+            self.linux_shutdown_timeout_sec
+            + self.linux_force_stop_timeout_sec
+            + self.pci_release_timeout_sec
+            + 65,
+        )
+
+    @property
+    def effective_win_wanted_ttl_sec(self) -> int:
+        return max(self.win_wanted_ttl_sec, self.effective_lock_timeout_sec + 30)
+
 
 def now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 def load_env_file(path: str) -> dict[str, str]:
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError(f"Config file not found: {path}")
     result: dict[str, str] = {}
-    if not path or not os.path.exists(path):
-        return result
     with open(path, "r", encoding="utf-8") as fh:
         for raw in fh:
             line = raw.strip()
@@ -112,9 +135,18 @@ def load_env_file(path: str) -> dict[str, str]:
     return result
 
 
-def _cfg_int(env: dict[str, str], key: str, default: int, *, min_value: int = 1) -> int:
+def _cfg_int(
+    env: dict[str, str],
+    key: str,
+    default: int | None = None,
+    *,
+    min_value: int = 1,
+    required: bool = False,
+) -> int:
     raw = (env.get(key) or "").strip()
     if not raw:
+        if required or default is None:
+            raise ValueError(f"Missing required integer setting: {key}")
         return default
     val = int(raw)
     if val < min_value:
@@ -136,12 +168,14 @@ def load_config(config_path: str | None = None) -> HandoffConfig:
     path = (config_path or os.environ.get("PVE_GPU_HANDOFF_CONFIG") or DEFAULT_CONFIG_PATH).strip()
     env = load_env_file(path)
 
-    win_vmid = _cfg_int(env, "WIN_VMID", 103, min_value=100)
-    linux_vmid = _cfg_int(env, "LINUX_VMID", 107, min_value=100)
+    win_vmid = _cfg_int(env, "WIN_VMID", min_value=100, required=True)
+    linux_vmid = _cfg_int(env, "LINUX_VMID", min_value=100, required=True)
     if win_vmid == linux_vmid:
         raise ValueError(f"WIN_VMID and LINUX_VMID must differ (both {win_vmid})")
 
-    gpu_pci = (env.get("GPU_PCI_BASE") or "0000:01:00").strip()
+    gpu_pci = (env.get("GPU_PCI_BASE") or "").strip()
+    if not gpu_pci:
+        raise ValueError("Missing required setting: GPU_PCI_BASE")
     if not PCI_ADDR_RE.match(gpu_pci):
         raise ValueError(f"Invalid GPU_PCI_BASE format: {gpu_pci!r}")
 
@@ -150,10 +184,7 @@ def load_config(config_path: str | None = None) -> HandoffConfig:
     if not win_hostpci0.startswith(gpu_pci) or not linux_hostpci0.startswith(gpu_pci):
         raise ValueError("WIN_HOSTPCI0 and LINUX_HOSTPCI0 must start with GPU_PCI_BASE")
 
-    health_url = validate_http_url(
-        env.get("LINUX_HEALTH_URL", "http://192.0.2.20:8080/health"),
-        field_name="LINUX_HEALTH_URL",
-    )
+    health_url = validate_http_url(env.get("LINUX_HEALTH_URL", ""), field_name="LINUX_HEALTH_URL")
     webhook_url = validate_http_url(env.get("WEBHOOK_URL", ""), field_name="WEBHOOK_URL")
     extra_webhook_url = validate_http_url(env.get("EXTRA_WEBHOOK_URL", ""), field_name="EXTRA_WEBHOOK_URL")
 
@@ -163,7 +194,7 @@ def load_config(config_path: str | None = None) -> HandoffConfig:
 
     return HandoffConfig(
         config_path=path,
-        script_path=os.path.abspath(env.get("HANDOFF_SCRIPT_PATH") or __file__),
+        script_path=os.path.abspath((env.get("HANDOFF_SCRIPT_PATH") or "").strip() or __file__),
         win_vmid=win_vmid,
         linux_vmid=linux_vmid,
         win_name=(env.get("WIN_NAME") or "Windows11").strip(),
@@ -239,17 +270,23 @@ def vm_status(vmid: int) -> str:
     return parts[1] if len(parts) >= 2 else "unknown"
 
 
-def vm_conf_text(cfg: HandoffConfig, vmid: int) -> str:
+def vm_active_conf_text(cfg: HandoffConfig, vmid: int) -> str:
+    """Return only the active top-level stanza of a Proxmox VM .conf (excluding [snapshot]/[PENDING])."""
     path = os.path.join(cfg.pve_conf_dir, f"{vmid}.conf")
+    lines: list[str] = []
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            return fh.read()
+            for line in fh:
+                if line.lstrip().startswith("["):
+                    break
+                lines.append(line)
     except OSError:
         return ""
+    return "".join(lines)
 
 
 def vm_lock_name(cfg: HandoffConfig, vmid: int) -> str:
-    text = vm_conf_text(cfg, vmid)
+    text = vm_active_conf_text(cfg, vmid)
     match = re.search(r"^lock:\s*(\S+)", text, flags=re.MULTILINE)
     return match.group(1) if match else ""
 
@@ -285,13 +322,19 @@ def is_auto_handoff_paused(cfg: HandoffConfig) -> tuple[bool, str]:
 
 
 def _atomic_write_private(path: str, content: str) -> None:
-    tmp = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
     try:
-        os.write(fd, content.encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def set_win_wanted(cfg: HandoffConfig) -> None:
@@ -314,7 +357,7 @@ def is_win_wanted_fresh(cfg: HandoffConfig) -> bool:
     except FileNotFoundError:
         return False
     age = time.time() - st.st_mtime
-    if age < cfg.win_wanted_ttl_sec:
+    if age < cfg.effective_win_wanted_ttl_sec:
         return True
     if vm_status(cfg.win_vmid) == "running":
         return True
@@ -378,10 +421,11 @@ def host_mem_summary() -> str:
 
 
 @contextmanager
-def handoff_lock(cfg: HandoffConfig, timeout_sec: int = 90) -> Iterator[None]:
-    fd = os.open(cfg.lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+def handoff_lock(cfg: HandoffConfig, timeout_sec: int | None = None) -> Iterator[None]:
+    limit = cfg.effective_lock_timeout_sec if timeout_sec is None else timeout_sec
+    fd = os.open(cfg.lock_file, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     os.set_inheritable(fd, False)
-    deadline = time.monotonic() + timeout_sec
+    deadline = time.monotonic() + limit
     acquired = False
     try:
         while True:
@@ -391,7 +435,7 @@ def handoff_lock(cfg: HandoffConfig, timeout_sec: int = 90) -> Iterator[None]:
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out waiting {timeout_sec}s for {cfg.lock_file}")
+                    raise TimeoutError(f"Timed out waiting {limit}s for {cfg.lock_file}")
                 time.sleep(0.5)
         yield
     finally:
@@ -438,7 +482,7 @@ def post_json(
     for attempt in range(1, attempts + 1):
         req = urllib.request.Request(url, data=raw, method="POST", headers=req_headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _WEBHOOK_OPENER.open(req, timeout=timeout) as resp:
                 status = resp.status
                 body = resp.read(512).decode("utf-8", "replace").strip()
                 if 200 <= status < 300:
@@ -529,7 +573,7 @@ def send_webhook(
 
 
 def spawn_detached(cfg: HandoffConfig, unit_prefix: str, args: list[str]) -> None:
-    unit = f"{unit_prefix}-{int(time.time())}-{os.getpid()}"
+    unit = f"{unit_prefix}-{int(time.time())}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     proc = run_cmd(
         [
             "systemd-run",
@@ -537,6 +581,7 @@ def spawn_detached(cfg: HandoffConfig, unit_prefix: str, args: list[str]) -> Non
             "--collect",
             f"--unit={unit}",
             f"--description=PVE GPU handoff ({unit_prefix})",
+            "--",
             sys.executable,
             cfg.script_path,
             "--config",
@@ -552,7 +597,11 @@ def spawn_detached(cfg: HandoffConfig, unit_prefix: str, args: list[str]) -> Non
 def stop_linux_vm_cleanly(cfg: HandoffConfig) -> tuple[bool, bool, float, str]:
     """Stop the Linux VM gracefully (fallback force-stop). Returns (ok, forced, elapsed_sec, err)."""
     t0 = time.monotonic()
-    if vm_status(cfg.linux_vmid) == "stopped" and not vm_pid_exists(cfg, cfg.linux_vmid):
+    if (
+        vm_status(cfg.linux_vmid) == "stopped"
+        and not vm_pid_exists(cfg, cfg.linux_vmid)
+        and not vm_cleanup_flag_exists(cfg, cfg.linux_vmid)
+    ):
         return True, False, 0.0, ""
 
     log(
@@ -560,10 +609,14 @@ def stop_linux_vm_cleanly(cfg: HandoffConfig) -> tuple[bool, bool, float, str]:
         f"VM {cfg.win_vmid} ({cfg.win_name}) starting: gracefully shutting down VM {cfg.linux_vmid} ({cfg.linux_name})...",
         stderr=True,
     )
-    run_cmd(
+    last_err = ""
+    shut_proc = run_cmd(
         ["qm", "shutdown", str(cfg.linux_vmid), "--timeout", str(cfg.linux_shutdown_timeout_sec)],
         timeout=cfg.linux_shutdown_timeout_sec + 15,
     )
+    if shut_proc.returncode != 0:
+        last_err = (shut_proc.stderr or shut_proc.stdout).strip()[:300]
+        log(cfg, f"WARN: qm shutdown {cfg.linux_vmid} exited {shut_proc.returncode}: {last_err}", stderr=True)
 
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
@@ -579,10 +632,13 @@ def stop_linux_vm_cleanly(cfg: HandoffConfig) -> tuple[bool, bool, float, str]:
         return True, False, round(time.monotonic() - t0, 1), ""
 
     log(cfg, f"WARN: VM {cfg.linux_vmid} did not stop gracefully; falling back to qm stop...", stderr=True)
-    run_cmd(
+    stop_proc = run_cmd(
         ["qm", "stop", str(cfg.linux_vmid), "--timeout", str(cfg.linux_force_stop_timeout_sec)],
         timeout=cfg.linux_force_stop_timeout_sec + 15,
     )
+    if stop_proc.returncode != 0:
+        last_err = (stop_proc.stderr or stop_proc.stdout).strip()[:300] or last_err
+        log(cfg, f"WARN: qm stop {cfg.linux_vmid} exited {stop_proc.returncode}: {last_err}", stderr=True)
 
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -597,16 +653,14 @@ def stop_linux_vm_cleanly(cfg: HandoffConfig) -> tuple[bool, bool, float, str]:
     if vm_status(cfg.linux_vmid) == "stopped" and not vm_pid_exists(cfg, cfg.linux_vmid):
         return True, True, round(time.monotonic() - t0, 1), ""
 
-    return (
-        False,
-        True,
-        round(time.monotonic() - t0, 1),
-        f"VM {cfg.linux_vmid} still running after graceful shutdown and force stop",
-    )
+    err_detail = f"VM {cfg.linux_vmid} still running after graceful shutdown and force stop"
+    if last_err:
+        err_detail = f"{err_detail} ({last_err})"
+    return False, True, round(time.monotonic() - t0, 1), err_detail
 
 
 def ensure_linux_vm_config(cfg: HandoffConfig) -> None:
-    text = vm_conf_text(cfg, cfg.linux_vmid)
+    text = vm_active_conf_text(cfg, cfg.linux_vmid)
     args: list[str] = []
     if not re.search(rf"^memory:\s*{cfg.linux_run_mem_mib}\b", text, flags=re.MULTILINE):
         args.extend(["--memory", str(cfg.linux_run_mem_mib)])
@@ -627,7 +681,7 @@ def probe_basalt_loaded(cfg: HandoffConfig) -> tuple[bool, str]:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False, ""
     try:
-        with urllib.request.urlopen(cfg.linux_health_url, timeout=3) as resp:
+        with _DIRECT_LAN_OPENER.open(cfg.linux_health_url, timeout=3) as resp:
             body = resp.read(2048).decode("utf-8", "replace").strip()
             if resp.status == 200:
                 data = json.loads(body)
@@ -641,8 +695,12 @@ def probe_basalt_loaded(cfg: HandoffConfig) -> tuple[bool, str]:
 def handle_win_pre_start(cfg: HandoffConfig) -> int:
     set_win_wanted(cfg)
     try:
-        with handoff_lock(cfg, timeout_sec=90):
-            had_linux = (vm_status(cfg.linux_vmid) != "stopped") or vm_pid_exists(cfg, cfg.linux_vmid)
+        with handoff_lock(cfg):
+            had_linux = (
+                vm_status(cfg.linux_vmid) != "stopped"
+                or vm_pid_exists(cfg, cfg.linux_vmid)
+                or vm_cleanup_flag_exists(cfg, cfg.linux_vmid)
+            )
             ok, forced, stop_sec, err = stop_linux_vm_cleanly(cfg)
             if not ok:
                 clear_win_wanted(cfg)
@@ -814,7 +872,7 @@ def cmd_return_to_linux(cfg: HandoffConfig, *, no_settle: bool = False, manual: 
 
     started_now = False
     try:
-        with handoff_lock(cfg, timeout_sec=90):
+        with handoff_lock(cfg):
             reason = should_abort_reason()
             if reason:
                 log(cfg, f"return-to-linux aborted inside lock: {reason}")
@@ -832,9 +890,8 @@ def cmd_return_to_linux(cfg: HandoffConfig, *, no_settle: bool = False, manual: 
                 )
                 return 1
 
-            ensure_linux_vm_config(cfg)
-
             if vm_status(cfg.linux_vmid) != "running":
+                ensure_linux_vm_config(cfg)
                 log(
                     cfg,
                     f"Starting VM {cfg.linux_vmid} ({cfg.linux_name}) with PCI {cfg.gpu_pci_base} and {cfg.linux_run_mem_mib} MiB RAM...",
@@ -867,6 +924,23 @@ def cmd_return_to_linux(cfg: HandoffConfig, *, no_settle: bool = False, manual: 
             )
         return 1
 
+    linux_mem_gib = round(cfg.linux_run_mem_mib / 1024, 1)
+    action_note = "auto-started" if started_now else "already running"
+
+    # If no health endpoint is configured, confirm VM boot immediately without spinning.
+    if not cfg.linux_health_url:
+        elapsed = round(time.monotonic() - t0, 1)
+        mem_info = host_mem_summary()
+        title = f"GPU Returned: VM {cfg.linux_vmid} ({cfg.linux_name}) started"
+        message = (
+            f"{cfg.win_name} (VM {cfg.win_vmid}) stopped; returned PCI {cfg.gpu_pci_base} and {linux_mem_gib:g} GiB RAM to VM {cfg.linux_vmid} ({cfg.linux_name}).\n"
+            f"- VM {cfg.linux_vmid} {action_note} in {elapsed}s (health polling disabled: LINUX_HEALTH_URL is empty)\n"
+            f"- {mem_info}"
+        )
+        send_webhook(cfg, title, message, severity="info", event_code="linux_started")
+        log(cfg, f"return-to-linux complete: VM {cfg.linux_vmid} started in {elapsed}s (no health URL)")
+        return 0
+
     # Lock is released before polling so Windows startup can preempt cleanly mid-load.
     deadline = time.monotonic() + cfg.basalt_ready_timeout_sec
     loaded = False
@@ -885,11 +959,9 @@ def cmd_return_to_linux(cfg: HandoffConfig, *, no_settle: bool = False, manual: 
 
     elapsed = round(time.monotonic() - t0, 1)
     mem_info = host_mem_summary()
-    linux_mem_gib = round(cfg.linux_run_mem_mib / 1024, 1)
 
     if loaded:
         title = f"GPU Returned: VM {cfg.linux_vmid} ({cfg.linux_name}) ready"
-        action_note = "auto-started" if started_now else "already running"
         message = (
             f"{cfg.win_name} (VM {cfg.win_vmid}) stopped; returned PCI {cfg.gpu_pci_base} and {linux_mem_gib:g} GiB RAM to VM {cfg.linux_vmid} ({cfg.linux_name}).\n"
             f"- VM {cfg.linux_vmid} {action_note}; inference service loaded=true in {elapsed}s\n"
@@ -913,10 +985,19 @@ def cmd_return_to_linux(cfg: HandoffConfig, *, no_settle: bool = False, manual: 
 
 
 def handle_linux_pre_start(cfg: HandoffConfig) -> int:
-    if vm_status(cfg.win_vmid) != "stopped" or is_win_wanted_fresh(cfg) or is_win_rebooting(cfg):
+    win_lock = vm_lock_name(cfg, cfg.win_vmid)
+    if (
+        vm_status(cfg.win_vmid) != "stopped"
+        or vm_pid_exists(cfg, cfg.win_vmid)
+        or vm_cleanup_flag_exists(cfg, cfg.win_vmid)
+        or is_win_wanted_fresh(cfg)
+        or is_win_rebooting(cfg)
+        or bool(win_lock)
+    ):
+        reason = f"lock={win_lock}" if win_lock else "running, starting, rebooting, or cleaning up"
         msg = (
             f"Refusing to start VM {cfg.linux_vmid} ({cfg.linux_name}): "
-            f"VM {cfg.win_vmid} ({cfg.win_name}) is running, starting, or rebooting and has priority over PCI {cfg.gpu_pci_base}."
+            f"VM {cfg.win_vmid} ({cfg.win_name}) is {reason} and has priority over PCI {cfg.gpu_pci_base}."
         )
         log(cfg, f"BLOCKED: {msg}", stderr=True)
         return 1

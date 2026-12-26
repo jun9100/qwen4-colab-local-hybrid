@@ -1165,7 +1165,7 @@ def sub2api_disable(cfg: dict[str, str], account_id: str, *, dry_run: bool = Fal
 
 
 def local_ctl_status(cfg: dict[str, str]) -> tuple[int, dict[str, Any] | None, str]:
-    base = cfg.get("LLM_CTL_URL", "").rstrip("/")
+    base = (cfg.get("LLM_CTL_URL") or "").strip().rstrip("/")
     if not base:
         return 0, None, "LLM_CTL_URL not configured"
     return http_json(
@@ -1178,7 +1178,7 @@ def local_ctl_status(cfg: dict[str, str]) -> tuple[int, dict[str, Any] | None, s
 
 
 def local_basalt_health(cfg: dict[str, str]) -> tuple[bool, dict[str, Any] | None]:
-    base = cfg.get("BASALT_URL", "").rstrip("/")
+    base = (cfg.get("BASALT_URL") or "").strip().rstrip("/")
     if not base:
         return False, None
     code, data, _ = http_json(
@@ -2465,7 +2465,7 @@ def cmd_switch_to_local(
     if not dry_run:
         healthy, _ = local_basalt_health(cfg)
         if not healthy:
-            ctl_base = cfg.get("LLM_CTL_URL", "").rstrip("/")
+            ctl_base = (cfg.get("LLM_CTL_URL") or "").strip().rstrip("/")
             if not ctl_base:
                 backoff_min = cfg_float(cfg, "LOCAL_FAILURE_BACKOFF_MIN", 30.0)
                 state["local_backoff_until"] = now_ts() + backoff_sec
@@ -2865,7 +2865,7 @@ def cmd_switch_to_colab(
                     dry_run=dry_run,
                 )
     elif prev_backend == "local" and cfg_bool(cfg, "PAUSE_LOCAL_DURING_COLAB", True):
-        ctl_base = cfg.get("LLM_CTL_URL", "").rstrip("/")
+        ctl_base = (cfg.get("LLM_CTL_URL") or "").strip().rstrip("/")
         if ctl_base and not dry_run:
             next_local = next_local_boundary(dt.datetime.now(), cfg_int(cfg, "LOCAL_START_HOUR", 1))
             until_str = next_local.strftime("%Y-%m-%dT%H:%M")
@@ -3411,7 +3411,11 @@ def cmd_status(cfg: dict[str, str], state: dict[str, Any]) -> int:
             min_cu=cfg_float(cfg, "MIN_CU_THRESHOLD", 25.0),
             priority_accounts=priority_account_ids_from(cfg),
         ),
-        "local_mode": "llm-ctl" if local_ctl_configured(cfg) else "headless-linux",
+        "local_mode": (
+            "llm-ctl"
+            if local_ctl_configured(cfg)
+            else ("headless-linux" if (cfg.get("BASALT_URL") or "").strip() else "disabled")
+        ),
         "local_basalt_url": cfg.get("BASALT_URL", "").strip() or None,
         "local_basalt_healthy": local_healthy,
         "local_basalt_max_context": (local_health_data or {}).get("max_context") if isinstance(local_health_data, dict) else None,
