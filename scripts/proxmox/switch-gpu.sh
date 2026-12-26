@@ -70,9 +70,17 @@ if [ -z "$WIN_VMID" ] || [ -z "$LINUX_VMID" ] || [ -z "$GPU_PCI_BASE" ]; then
 fi
 
 vm_status() { qm status "$1" | awk '{print $2}'; }
-vm_mem() { qm config "$1" | awk '/^memory:/{print $2; exit}'; }
 
-# Consume stdin to EOF so `set -o pipefail` never trips on SIGPIPE, and match literally (no regex metacharacters).
+# Consume stdin to EOF on all `qm config` helpers so `set -o pipefail` never trips on SIGPIPE,
+# ignore [snapshot]/[PENDING] stanzas, and match PCI IDs literally (no regex metacharacters).
+vm_mem() {
+  qm config "$1" | awk '
+    /^\[/ { in_extra = 1 }
+    !in_extra && /^memory:/ { val = $2 }
+    END { print val }
+  '
+}
+
 vm_has_gpu() {
   qm config "$1" | awk -v pci="$GPU_PCI_BASE" '
     BEGIN { found = 0 }

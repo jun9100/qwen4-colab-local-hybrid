@@ -383,8 +383,8 @@ class TestSwitchGpuCli(unittest.TestCase):
                 "case \"$1:$2\" in\n"
                 "  status:203) echo 'status: stopped' ;;\n"
                 "  status:207) echo 'status: running' ;;\n"
-                "  config:203) printf 'memory: 36864\\nhostpci0: 0000:01:00,pcie=1,x-vga=1\\nhookscript: local:snippets/gpu-handoff-hook.sh\\n' ;;\n"
-                "  config:207) printf 'memory: 45056\\nhostpci0: 0000:01:00,pcie=1\\nhookscript: local:snippets/gpu-handoff-hook.sh\\n' ;;\n"
+                "  config:203) printf 'memory: 36864\\nhostpci0: 0000:01:00,pcie=1,x-vga=1\\nhookscript: local:snippets/gpu-handoff-hook.sh\\n\\n[snap1]\\nmemory: 8192\\n' ;;\n"
+                "  config:207) printf 'memory: 45056\\nhostpci0: 0000:01:00,pcie=1\\nhookscript: local:snippets/gpu-handoff-hook.sh\\n\\n[snap1]\\nmemory: 6144\\n' ;;\n"
                 "esac\n",
                 encoding="utf-8",
             )
