@@ -138,3 +138,29 @@ switch-gpu.sh disable      # Persistently disable auto-return across host reboot
 switch-gpu.sh to-windows   # Manually switch to Windows (stops Linux VM + sends webhook)
 switch-gpu.sh to-linux     # Manually switch to Linux (shuts down Windows + boots Linux + sends webhook)
 ```
+
+---
+
+## 5. Optional: Passing Through a Dedicated NVMe SSD to the Headless Linux VM
+
+If you want to isolate 34–42 GiB model packs from your Proxmox host boot SSD, you can pass a spare M.2 NVMe SSD (in its own IOMMU group) directly to the headless Linux VM as `hostpci1`:
+
+1. **Verify PCI Vendor:Device ID uniqueness before early `vfio-pci` binding**:
+   - Before adding the NVMe controller ID (e.g. `126f:2263`) to `options vfio-pci ids=...` in `/etc/modprobe.d/` and running `update-initramfs -u`, run `lspci -nn -d <vendor:device>` to confirm no identical model is used as your PVE boot drive.
+2. **Fixing the SM2263XT / DRAM-less NVMe `MSI-X` BAR0 overlap error**:
+   - Some consumer NVMe controllers (notably Silicon Motion **SM2263XT / `126f:2263`**) advertise overlapping `MSI-X` Vector Table (`Count=22`, `0x2000..0x215F`) and `PBA` (`0x2100`) offsets inside their 16K BAR0. QEMU refuses to start with:
+     ```text
+     vfio 0000:05:00.0: failed to add PCI capability 0x11[0x50]@0xb0: table & pba overlap, or they don't fit in BARs, or don't align
+     ```
+   - **Fix**: Relocate MSI-X for `hostpci1` only (leaving `hostpci0` GPU untouched):
+     ```sh
+     qm set 107 --hostpci1 0000:05:00,pcie=1 --boot order=hostpci1 \
+       --args "-set device.hostpci1.x-msix-relocation=bar2"
+     ```
+   - Always test at least one full **shutdown → cold boot** cycle afterward to confirm clean PCIe FLR (`vfio-pci ...: resetting -> reset done`) and zero guest kernel NVMe errors.
+3. **Zero-secret SMART monitoring for passthrough NVMe drives**:
+   - Once passed through, the PVE host's `smartd` can no longer see the drive. Install `nvme-cli` inside the Linux VM and poll SMART JSON from the PVE host over QEMU Guest Agent (no SSH or webhook secrets inside the VM; skip quietly whenever the VM is stopped):
+     ```sh
+     qm guest exec 107 -- nvme smart-log -o json /dev/nvme0
+     ```
+   - Alert via your host webhook if `critical_warning != 0` (e.g. Bit 3 `0x8` firmware read-only lock), `avail_spare` drops, `media_errors` increases, or temperature crosses your threshold.

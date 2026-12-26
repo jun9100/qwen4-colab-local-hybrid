@@ -139,3 +139,29 @@ switch-gpu.sh disable      # 持久关闭自动交还（跨重启生效）
 switch-gpu.sh to-windows   # 手动切给 Windows（触发钩子停 Linux + 推 Webhook）
 switch-gpu.sh to-linux     # 手动切给 Linux（优雅关 Windows + 拉起 Linux 等就绪 + 推 Webhook）
 ```
+
+---
+
+## 五、进阶可选：为无头 Linux VM 直通独立 NVMe SSD 的避坑要点
+
+如果你希望把 34–42 GiB 模型文件与 PVE 系统盘彻底隔离，可以将一块闲置的独立 M.2 NVMe SSD（要求位于独立 IOMMU 分组）以 `hostpci1` 直通给无头 Linux 推理 VM：
+
+1. **早期绑定 `vfio-pci` 前务必确认 Vendor:Device ID 全局唯一**：
+   - 将目标 NVMe 控制器的 PCI ID（如 `126f:2263`）加入 `/etc/modprobe.d/*vfio*.conf` 的 `options vfio-pci ids=...` 并执行 `update-initramfs -u` 之前，先运行 `lspci -nn -d <vendor:device>` 确认宿主机上**没有同款型号的系统盘**，避免开机把 PVE 系统盘一起抢进 `vfio-pci`。
+2. **慧荣 SM2263XT 等 DRAM-less NVMe 主控的 `MSI-X` BAR0 重叠报错**：
+   - 部分消费级 NVMe（例如采用 Silicon Motion **SM2263XT / `126f:2263`** 主控的硬盘）固件在 16K BAR0 中将 `MSI-X` 向量表（`Count=22`，`0x2000..0x215F`）与 `PBA`（`0x2100`）声明重叠，QEMU 启动时会直接拒启并报错：
+     ```text
+     vfio 0000:05:00.0: failed to add PCI capability 0x11[0x50]@0xb0: table & pba overlap, or they don't fit in BARs, or don't align
+     ```
+   - **修复方法**：给该 NVMe 设备单独添加 QEMU MSI-X 重定位参数（仅作用于 `hostpci1`，不影响 `hostpci0` 显卡）：
+     ```sh
+     qm set 107 --hostpci1 0000:05:00,pcie=1 --boot order=hostpci1 \
+       --args "-set device.hostpci1.x-msix-relocation=bar2"
+     ```
+   - 迁移后务必实测一次「关机 → 再开机」的冷启 FLR 复位循环，确保宿主机 `vfio-pci ...: resetting → reset done` 与客机内核均零报错。
+3. **直通 NVMe 的零密钥 SMART 定时监测**：
+   - 硬盘直通后 PVE 宿主机的 `smartd` 无法再直接读取该盘；建议在 Linux VM 内安装 `nvme-cli`，在 PVE 宿主机通过 QEMU Guest Agent 定时采集 JSON 读数（无需在 VM 内放任何 SSH 或 Webhook 密钥，VM 关机期间自动静默跳过）：
+     ```sh
+     qm guest exec 107 -- nvme smart-log -o json /dev/nvme0
+     ```
+   - 重点监控 `critical_warning != 0`（如 Bit 3 = `0x8` 固件只读锁）、`avail_spare` 下跌、`media_errors` 增长与温度告警线，异常时直接复用宿主机 Webhook 推送告警。
