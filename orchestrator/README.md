@@ -20,9 +20,10 @@ sudo chmod 600 /srv/colab-pool/config.env
 ```
 
 Edit `/srv/colab-pool/config.env` to fill in:
-- `LOCAL_OVERRIDE_MODE`: `"colab-only"` (Plan A) or `"auto"` (Plan C hybrid)
+- `ACCOUNT_IDS` & `COLAB_AUTH_MODE`: comma-separated Colab account IDs (e.g. `"01,02,03,04"`) and CLI auth mode (`"colab-ext"` or `"adc"`)
+- `LOCAL_OVERRIDE_MODE`: `"colab-only"` (Plan A), `"auto"` (Plan C hybrid), or `"local-preferred"`
 - `COLAB_API_KEY`: strong random secret (never reuse real user passwords)
-- `SUB2API_BASE_URL` / `SUB2API_ADMIN_KEY` and slot account IDs
+- `SUB2API_BASE_URL` / `SUB2API_ADMIN_API_KEY` and `SUB2API_SLOT_A_ID` / `SUB2API_SLOT_B_ID` / `SUB2API_LOCAL_GPU_ID`
 - Optional `WEBHOOK_URL` / `WEBHOOK_SECRET` (receives HMAC-SHA256 headers `X-Webhook-Timestamp`, `X-Webhook-Event-Id`, `X-Webhook-Signature`)
 
 ### 2. Verify with `--dry-run` and `status`
@@ -65,8 +66,10 @@ Only needed if your local GPU machine is also used for desktop work or gaming.
 | `GET /status` | Bearer `ctltoken` | Current Basalt state, active game, quiet-window & manual override status |
 | `POST /start` | Bearer `ctltoken` | Request GPU wake (returns `409` if a game is running unless `force: true`) |
 | `POST /stop` | Bearer `ctltoken` | Unload Basalt via `POST /pause {"unload": true}` (`by: "api"`) |
-| `POST /local/stop` | Loopback (`127.0.0.1`) only | Desktop 1-click yield (`by: "local"`, respected by remote orchestrator) |
+| `POST /local/stop` | Loopback (`127.0.0.1`) + `Content-Type: application/json` + no `Origin` header | Desktop 1-click yield (`by: "local"`, respected by remote orchestrator) |
 | `POST /auto` | Bearer `ctltoken` | Clear manual override and return to schedule/game-window policy |
+| `GET /schedule` | Bearer `ctltoken` | Read current quiet-window schedule & `skip_dates` |
+| `POST /schedule` / `PUT /schedule` | Bearer `ctltoken` | Update `skip_dates` (`skip_dates`, `add_skip_date`, `remove_skip_date`) or `game_windows` |
 
 ---
 

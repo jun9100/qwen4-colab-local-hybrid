@@ -1,6 +1,5 @@
 import datetime as dt
 import importlib.util
-import json
 import os
 import struct
 import subprocess
@@ -98,7 +97,9 @@ class TestBootstrapScripts(unittest.TestCase):
             r = subprocess.run(["bash", "-n"], input=bash_src, text=True, capture_output=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             if not api_key:
-                self.assertNotIn("--api-key ''", bash_src)
+                self.assertNotIn("--api-key", bash_src)
+            else:
+                self.assertIn("--api-key test-key", bash_src)
 
 
 class TestSchedulingAndSecurityHelpers(unittest.TestCase):
@@ -110,32 +111,67 @@ class TestSchedulingAndSecurityHelpers(unittest.TestCase):
         self.assertEqual(len(sig1), 64)
         self.assertNotEqual(sig1, sig3)
 
-    def test_sanitize_log_text_redacts_emails_and_sk_keys(self):
-        if hasattr(orch, "sanitize_log_text"):
-            cleaned = orch.sanitize_log_text("user alice@example.com failed with sk-abcdefgh123456")
+    def test_read_tunnel_stderr_redacts_emails_and_sk_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {"POOL_DIR": td}
+            log_path = orch.tunnel_stderr_path(cfg, 18001)
+            log_path.write_text("auth failed for alice@example.com with key sk-abcdefgh123456\n", encoding="utf-8")
+            cleaned = orch.read_tunnel_stderr(cfg, 18001)
             self.assertNotIn("alice@example.com", cleaned)
             self.assertNotIn("sk-abcdefgh123456", cleaned)
+            self.assertIn("<email>", cleaned)
+            self.assertIn("<secret>", cleaned)
 
-    def test_candidate_ranking_respects_priority_cu_threshold_and_cooldown(self):
+    def test_select_best_account_respects_priority_cu_threshold_active_and_cooldown(self):
         now = 1_800_000_000.0
-        state = {
-            "accounts": {
-                "01": {"auth_ok": True, "remaining_cu": 20.0, "cooldown_until": 0, "last_used_at": 0},
-                "02": {"auth_ok": True, "remaining_cu": 190.0, "cooldown_until": now + 600, "last_used_at": 0},
-                "03": {"auth_ok": False, "remaining_cu": 200.0, "cooldown_until": 0, "last_used_at": 0},
-                "04": {"auth_ok": True, "remaining_cu": 199.0, "cooldown_until": 0, "last_used_at": 100},
-                "05": {"auth_ok": True, "remaining_cu": 120.0, "cooldown_until": 0, "last_used_at": 200},
-                "06": {"auth_ok": True, "remaining_cu": 199.0, "cooldown_until": 0, "last_used_at": 50},
-            }
+        accounts_state = {
+            "01": {"auth_ok": True, "remaining_cu": 20.0, "cooldown_until": 0, "last_used_at": 0},
+            "02": {"auth_ok": True, "remaining_cu": 190.0, "cooldown_until": now + 600, "last_used_at": 0},
+            "03": {"auth_ok": False, "remaining_cu": 200.0, "cooldown_until": 0, "last_used_at": 0},
+            "04": {"auth_ok": True, "remaining_cu": 199.0, "cooldown_until": 0, "last_used_at": 100},
+            "05": {"auth_ok": True, "remaining_cu": 120.0, "cooldown_until": 0, "last_used_at": 200},
+            "06": {"auth_ok": True, "remaining_cu": 199.0, "cooldown_until": 0, "last_used_at": 50},
+            "07": {"auth_ok": True, "remaining_cu": 200.0, "cooldown_until": 0, "last_used_at": 10},
         }
-        cfg = {
-            "MIN_CU_THRESHOLD": "32",
-            "PRIORITY_ACCOUNT_IDS": "05",
-            "ACCOUNT_IDS": "01,02,03,04,05,06",
+        ranked = orch.select_best_account(
+            ["01", "02", "03", "04", "05", "06", "07"],
+            accounts_state,
+            active_account="07",
+            min_cu=32.0,
+            now=now,
+            priority_accounts=["05"],
+        )
+        self.assertEqual(ranked, ["05", "06", "04"])
+
+    def test_sub2api_config_key_aliases_and_example_env_compat(self):
+        # Canonical keys from orchestrator.env.example
+        cfg_canonical = orch.load_env_file(REPO_ROOT / "configs" / "orchestrator.env.example")
+        self.assertTrue(orch.sub2api_http_configured(cfg_canonical))
+        self.assertEqual(orch.slot_sub2api_id(cfg_canonical, "a"), "1")
+        self.assertEqual(orch.slot_sub2api_id(cfg_canonical, "b"), "2")
+        self.assertTrue(len(orch.account_ids_from(cfg_canonical)) >= 1)
+
+        # Legacy alias keys also supported
+        cfg_alias = {
+            "SUB2API_BASE_URL": "http://127.0.0.1:8080",
+            "SUB2API_ADMIN_KEY": "alias-key",
+            "SUB2API_COLAB_SLOT_A_ID": "11",
+            "SUB2API_COLAB_SLOT_B_ID": "12",
         }
-        if hasattr(orch, "rank_colab_accounts"):
-            ranked = orch.rank_colab_accounts(cfg, state, now=now)
-            self.assertEqual(ranked, ["05", "06", "04"])
+        self.assertTrue(orch.sub2api_http_configured(cfg_alias))
+        self.assertEqual(orch.slot_sub2api_id(cfg_alias, "a"), "11")
+        self.assertEqual(orch.slot_sub2api_id(cfg_alias, "b"), "12")
+
+    def test_effective_schedule_target_supports_local_only_alias(self):
+        noon = dt.datetime(2026, 12, 23, 12, 0)
+        want_local, reason = orch.effective_schedule_target({"LOCAL_OVERRIDE_MODE": "local-only"}, noon)
+        self.assertTrue(want_local)
+        self.assertEqual(reason, "override:local-preferred")
+
+    def test_is_tunnel_pid_alive_checks_persisted_external_pid(self):
+        self.assertTrue(orch.is_tunnel_pid_alive(os.getpid()))
+        self.assertFalse(orch.is_tunnel_pid_alive(999_999_999))
+        self.assertFalse(orch.is_tunnel_pid_alive(None))
 
 
 if __name__ == "__main__":

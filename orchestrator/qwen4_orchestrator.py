@@ -18,6 +18,7 @@ import fcntl
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -202,7 +203,15 @@ def is_tunnel_pid_alive(pid: int | None) -> bool:
             _LOCAL_TUNNEL_PROCS.pop(pid, None)
             return False
         return True
-    return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def resolve_proxy_url(raw: str, *, runner=subprocess.run) -> str:
@@ -354,6 +363,8 @@ def is_date_in_holiday_list(target_date: dt.date, raw_spec: str) -> bool:
 def effective_schedule_target(cfg: dict[str, str], now_dt: dt.datetime) -> tuple[bool, str]:
     """Return (want_local, reason) applying override mode/expiry, holiday dates, and daily local window."""
     mode = (cfg.get("LOCAL_OVERRIDE_MODE", "auto") or "auto").strip().lower()
+    if mode == "local-only":
+        mode = "local-preferred"
     if mode not in ("auto", "colab-only", "local-preferred"):
         mode = "auto"
     if mode != "auto":
@@ -427,7 +438,7 @@ def should_rotate_colab_shift(
 ) -> tuple[bool, str]:
     """Decide whether the active Colab shift should rotate by age limit or clock-aligned off-peak window."""
     ts = now_ts() if now is None else float(now)
-    shift_hours = cfg_float(cfg, "COLAB_SHIFT_HOURS", 9.0)
+    shift_hours = cfg_float(cfg, "COLAB_SHIFT_HOURS", 11.0)
     started = state.get("shift_started_at")
     age_hours = (ts - float(started)) / 3600.0 if started else 999.0
     if age_hours >= shift_hours:
@@ -668,7 +679,7 @@ def find_zombie_sessions(
 
 
 # ---------------------------------------------------------------------------
-# Generic HMAC-SHA256 Webhook client (X-Webhook-Timestamp / X-Webhook-Id / X-Webhook-Signature)
+# Generic HMAC-SHA256 Webhook client (X-Webhook-Timestamp / X-Webhook-Event-Id / X-Webhook-Signature)
 # ---------------------------------------------------------------------------
 
 ALL_WEBHOOK_EVENT_TYPES: tuple[str, ...] = (
@@ -719,6 +730,9 @@ def send_webhook(
         log(f"[webhook skipped: not configured] {event_type}: {summary}")
         return False
     parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        log(f"[webhook skipped: unsupported scheme {parsed.scheme!r}] {event_type}")
+        return False
     path = parsed.path or "/"
     body_obj = {
         "type": event_type,
@@ -893,8 +907,12 @@ def run_sub2api_admin(cfg: dict[str, str], args: list[str], *, dry_run: bool = F
     return True
 
 
+def sub2api_admin_api_key_from(cfg: dict[str, str]) -> str:
+    return (cfg.get("SUB2API_ADMIN_API_KEY") or cfg.get("SUB2API_ADMIN_KEY") or "").strip()
+
+
 def sub2api_http_configured(cfg: dict[str, str]) -> bool:
-    return bool(cfg.get("SUB2API_BASE_URL", "").strip() and cfg.get("SUB2API_ADMIN_API_KEY", "").strip())
+    return bool(cfg.get("SUB2API_BASE_URL", "").strip() and sub2api_admin_api_key_from(cfg))
 
 
 def sub2api_clear_error(cfg: dict[str, str], account_id: str, *, dry_run: bool = False) -> bool:
@@ -909,7 +927,7 @@ def sub2api_clear_error(cfg: dict[str, str], account_id: str, *, dry_run: bool =
         code, _, raw = http_json(
             url,
             method="POST",
-            token=cfg["SUB2API_ADMIN_API_KEY"].strip(),
+            token=sub2api_admin_api_key_from(cfg),
             auth_header=cfg.get("SUB2API_AUTH_HEADER", "x-api-key").strip() or "x-api-key",
             body={},
             proxy_url=cfg.get("SUB2API_PROXY", "").strip(),
@@ -927,7 +945,7 @@ def sub2api_set_schedulable(cfg: dict[str, str], account_id: str, schedulable: b
         return False
     if sub2api_http_configured(cfg):
         base = cfg["SUB2API_BASE_URL"].strip().rstrip("/")
-        token = cfg["SUB2API_ADMIN_API_KEY"].strip()
+        token = sub2api_admin_api_key_from(cfg)
         auth_header = cfg.get("SUB2API_AUTH_HEADER", "x-api-key").strip() or "x-api-key"
         proxy = cfg.get("SUB2API_PROXY", "").strip()
         url = f"{base}/api/v1/admin/accounts/{account_id}/schedulable"
@@ -1179,7 +1197,9 @@ def slot_port(cfg: dict[str, str], slot: str) -> int:
 
 
 def slot_sub2api_id(cfg: dict[str, str], slot: str) -> str:
-    return cfg.get("SUB2API_SLOT_A_ID", "") if slot == "a" else cfg.get("SUB2API_SLOT_B_ID", "")
+    if slot == "a":
+        return (cfg.get("SUB2API_SLOT_A_ID") or cfg.get("SUB2API_COLAB_SLOT_A_ID") or "").strip()
+    return (cfg.get("SUB2API_SLOT_B_ID") or cfg.get("SUB2API_COLAB_SLOT_B_ID") or "").strip()
 
 
 def check_tunnel_health(
@@ -1209,24 +1229,28 @@ def check_tunnel_health(
 def kill_pid(pid: int | None) -> None:
     if not pid or pid <= 1:
         return
+    proc = _LOCAL_TUNNEL_PROCS.pop(pid, None)
     try:
-        os.kill(pid, signal.SIGTERM)
-        for _ in range(10):
-            time.sleep(0.3)
-            os.kill(pid, 0)
-        os.kill(pid, signal.SIGKILL)
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+        else:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(10):
+                time.sleep(0.3)
+                os.kill(pid, 0)
+            os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     except OSError as exc:
         log(f"kill_pid({pid}) error: {exc}")
     finally:
         _LOCAL_TUNNEL_EXIT_CODES.pop(pid, None)
-        proc = _LOCAL_TUNNEL_PROCS.pop(pid, None)
-        if proc is not None:
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
 
 
 def remote_llama_bootstrap_script(cfg: dict[str, str]) -> str:
@@ -1539,7 +1563,16 @@ def harvest_colab_expert_profile(
         if not m:
             log(f"acc-{acc_id}: no learned expert profile found at {remote_path} (will start harvesting next shift)")
             return False
-        raw = gzip.decompress(base64.b64decode(m.group(1), validate=True))
+        b64_payload = m.group(1)
+        if len(b64_payload) > 512 * 1024:
+            log(f"acc-{acc_id}: harvested expert profile payload too large ({len(b64_payload)} chars); rejecting")
+            return False
+        gz_bytes = base64.b64decode(b64_payload, validate=True)
+        with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes)) as gz:
+            raw = gz.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
+            log(f"acc-{acc_id}: decompressed expert profile exceeds 2 MiB safety cap; rejecting")
+            return False
         ok, desc = validate_expert_profile_bytes(raw)
         if not ok:
             log(f"acc-{acc_id}: harvested expert profile rejected ({desc})")
@@ -1966,7 +1999,7 @@ def evaluate_ttft_alert(
     now: float | None = None,
 ) -> dict[str, Any]:
     """Pure state-machine evaluating sustained TTFT threshold breaches and recovery."""
-    if not cfg_bool(cfg, "TTFT_ALERT_ENABLED", True):
+    if not cfg_bool(cfg, "TTFT_ALERT_ENABLED", False):
         return {"action": "disabled"}
 
     ts = now_ts() if now is None else float(now)
@@ -2135,7 +2168,7 @@ def check_ttft_alert(
     now: float | None = None,
 ) -> str:
     """Fetch ctl metrics, update TTFT alert state, and emit Webhook on transition."""
-    if not cfg_bool(cfg, "TTFT_ALERT_ENABLED", True):
+    if not cfg_bool(cfg, "TTFT_ALERT_ENABLED", False):
         return "disabled"
     metrics = (fetcher or fetch_ctl_metrics)(cfg, "1h")
     if metrics is None:
@@ -2264,7 +2297,7 @@ def _is_transient_network_error(text: str) -> bool:
 
 def cmd_audit(cfg: dict[str, str], state: dict[str, Any], *, dry_run: bool = False) -> int:
     ids = account_ids_from(cfg)
-    max_h = cfg_float(cfg, "MAX_SESSION_HOURS", 10.5)
+    max_h = cfg_float(cfg, "MAX_SESSION_HOURS", 11.4)
     whoami_attempts = max(1, cfg_int(cfg, "AUDIT_WHOAMI_ATTEMPTS", 2))
     whoami_retry_sec = max(0.0, cfg_float(cfg, "AUDIT_WHOAMI_RETRY_DELAY_SEC", 3.0))
     expired_accounts: list[str] = []
@@ -2488,6 +2521,7 @@ def cmd_switch_to_local(
         active_session=None,
         active_tunnel_pid=None,
         active_colab_engine=None,
+        active_colab_gpu=None,
         shift_started_at=now_ts(),
         consecutive_health_fails=0,
         local_backoff_until=0.0,
@@ -3078,7 +3112,7 @@ def _maybe_rotate_colab_shift(
         return
     started = state.get("shift_started_at")
     age_hours = (now_ts() - float(started)) / 3600.0 if started else 999.0
-    urgent_hours = cfg_float(cfg, "COLAB_URGENT_FALLBACK_HOURS", 11.0)
+    urgent_hours = cfg_float(cfg, "COLAB_URGENT_FALLBACK_HOURS", 11.2)
     rot_retry_sec = cfg_float(cfg, "COLAB_ROTATION_RETRY_MIN", 15.0) * 60.0
     rot_backoff = float(state.get("colab_rotation_backoff_until") or 0.0)
     if dry_run or rot_backoff <= now_ts() or age_hours >= urgent_hours:
@@ -3334,9 +3368,9 @@ def cmd_status(cfg: dict[str, str], state: dict[str, Any]) -> int:
         "active_account": state.get("active_account"),
         "active_session": state.get("active_session"),
         "shift_elapsed_hours": elapsed_h,
-        "colab_shift_limit_hours": cfg_float(cfg, "COLAB_SHIFT_HOURS", 9.0),
-        "colab_urgent_fallback_hours": cfg_float(cfg, "COLAB_URGENT_FALLBACK_HOURS", 11.0),
-        "max_session_hours": cfg_float(cfg, "MAX_SESSION_HOURS", 10.5),
+        "colab_shift_limit_hours": cfg_float(cfg, "COLAB_SHIFT_HOURS", 11.0),
+        "colab_urgent_fallback_hours": cfg_float(cfg, "COLAB_URGENT_FALLBACK_HOURS", 11.2),
+        "max_session_hours": cfg_float(cfg, "MAX_SESSION_HOURS", 11.4),
         "colab_offpeak_rotate_windows": (cfg.get("COLAB_OFFPEAK_ROTATE_WINDOWS", "") or "").strip(),
         "colab_offpeak_min_age_hours": cfg_float(cfg, "COLAB_OFFPEAK_MIN_AGE_HOURS", 2.0),
         "priority_accounts": priority_account_ids_from(cfg),

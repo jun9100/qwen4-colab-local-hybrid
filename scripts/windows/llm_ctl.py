@@ -70,7 +70,7 @@ def read_json(path: str, default):
 
 
 def write_json(path: str, data) -> None:
-    tmp = path + ".tmp"
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
@@ -137,7 +137,7 @@ def schedule_info(now: dt.datetime):
             in_win = True
             active_end = max(active_end or end, end)
             boundaries.append(end)
-        elif now < start:
+        elif now < start and not skipped:
             boundaries.append(start)
             boundaries.append(end)
     nxt = min(boundaries) if boundaries else None
@@ -358,7 +358,8 @@ def notify(text: str) -> None:
         if cfg.get("webhook_token_file"):
             headers["Authorization"] = "Bearer " + read_secret(cfg["webhook_token_file"])
         req = urllib.request.Request(url, data=json.dumps({"text": text}).encode(), headers=headers, method="POST")
-        urllib.request.urlopen(req, timeout=10).read()
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read()
     except Exception as e:  # noqa: BLE001
         log(f"webhook failed: {e}")
 
@@ -461,23 +462,27 @@ def parse_until(value, now: dt.datetime):
 
 
 def snapshot(live_probe: bool = True) -> dict:
-    now = dt.datetime.now()
-    in_win, nxt, active_end = schedule_info(now)
-    snap = dict(status)
+    actual = None
+    is_paused = False
     if live_probe:
         actual, is_paused = probe_engine(timeout=3)
-        snap["engine"] = actual
-        snap["paused"] = is_paused
-    return {
-        **snap,
-        "now": now.isoformat(timespec="seconds"),
-        "in_game_window": in_win,
-        "game_window_end": active_end.isoformat(timespec="minutes") if active_end else None,
-        "next_schedule_change": nxt.isoformat(timespec="minutes") if nxt else None,
-        "manual": manual_active(now),
-        "skip_dates": state.get("skip_dates", []),
-        "game_windows": cfg.get("game_windows", []),
-    }
+    with lock:
+        now = dt.datetime.now()
+        in_win, nxt, active_end = schedule_info(now)
+        snap = dict(status)
+        if live_probe:
+            snap["engine"] = actual
+            snap["paused"] = is_paused
+        return {
+            **snap,
+            "now": now.isoformat(timespec="seconds"),
+            "in_game_window": in_win,
+            "game_window_end": active_end.isoformat(timespec="minutes") if active_end else None,
+            "next_schedule_change": nxt.isoformat(timespec="minutes") if nxt else None,
+            "manual": manual_active(now),
+            "skip_dates": list(state.get("skip_dates", [])),
+            "game_windows": list(cfg.get("game_windows", [])),
+        }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -495,17 +500,30 @@ class Handler(BaseHTTPRequestHandler):
     def authed(self) -> bool:
         local = self.client_address[0] in ("127.0.0.1", "::1")
         if self.path.startswith("/local/"):
-            return local
+            if not local:
+                return False
+            # Block browser cross-origin simple POST CSRF against loopback control endpoints
+            if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site") not in (None, "", "none"):
+                return False
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            return ctype == "application/json"
         if not CTL_TOKEN:
             return False
-        tok = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return False
+        tok = auth[len("Bearer "):].strip()
         return hmac.compare_digest(tok.encode(), CTL_TOKEN.encode())
 
     def body(self) -> dict:
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 65536:
-            raise ValueError("body too large")
-        return json.loads(self.rfile.read(n) or b"{}") if n else {}
+        raw_len = self.headers.get("Content-Length")
+        n = int(raw_len) if raw_len is not None and raw_len != "" else 0
+        if n < 0 or n > 65536:
+            raise ValueError("invalid content length")
+        parsed = json.loads(self.rfile.read(n) or b"{}") if n else {}
+        if not isinstance(parsed, dict):
+            raise ValueError("request body must be a JSON object")
+        return parsed
 
     def do_GET(self) -> None:
         if self.path == "/healthz":
