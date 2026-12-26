@@ -41,11 +41,12 @@
   - Windows 空闲物理内存与系统 Commit 分离判定，降低 32–36 GB 主机误触发内存守卫概率（`7cb30546`）；
   - `kv=nvfp4` 直接 Tensor Core 解码（`b40cbbdb`）。
 
-### 生产实测数据（PVE Win11 VM + RTX 5060 Ti 16GB + `v0.11.0`）
-- 模型：`Qwen4-35B-A3B-Abliterated-NVFP4.basalt`（`kv=nvfp4`，`262K`，`max-running=2`，`pool-workers=5`）
-- **热加载**：`22.7s` 加载 `29.3 GiB`（`cuda0=12.8 GiB` 驻留 `6,437 / 10,240` 专家 + `ram=16.5 GiB`，剩余 `856 MiB` VRAM）
-- **中文代码生成（1,024 tok）**：**`253.2 tok/s`**，TTFT `0.28s`，DFlash 2 接受率 **`75%`**（`dl=4.89`），VRAM 命中率 **`94.1%`**，`pcie=0.0%`
-- **结构化 JSON（512 tok，`reasoning-wrap-up: "bare"`）**：**`200.9 tok/s`**，TTFT `0.42s`，DFlash 2 接受率 `59%`，VRAM 命中率 **`97.0%`**，`pcie=0.0%`
+### 生产实测数据（同台 PVE 宿主机：Windows 11 VM vs 无头 Ubuntu 24.04 VM + RTX 5060 Ti 16GB + `v0.11.0`）
+- 模型：`Qwen4-35B-A3B-Abliterated-NVFP4.basalt`（`kv=nvfp4`，`262K`，`max-running=2`，`pool-workers=5`，`T=0.2`）
+- **Windows 11 VM**：热加载 `22.7s`（`29.3 GiB`，`cuda0=12.8 GiB` 驻留 **`6,437 / 10,240`** 专家 + `ram=16.5 GiB`，剩 `856 MiB` VRAM）；Python LRU **`253.2 tok/s`**（TTFT `0.28s`，命中 `94.1%`，`dl=4.89`）；结构化 JSON **`200.9 tok/s`**（TTFT `0.42s`，命中 `97.0%`）。
+- **无头 Ubuntu 24.04 VM（推荐，摆脱 WDDM）**：热加载 **`16.5s`**（`41.9 GiB`，含 `10.7 GiB` `ple-io=ram`；`cuda0=13.8 GiB` 驻留 **`6,994 / 10,240`** 专家，比 Windows 多出 **`+557` 专家 / `+1.0 GiB` 显存**）；Python LRU **`357.9 tok/s` (+41.4%)**（TTFT **`0.12s` (-57%)**，命中 **`97.8%`**，`dl=4.99`）；结构化 JSON `182.7 tok/s`（TTFT **`0.25s` (-40%)**，命中 `96.4%`）；`io_uring` vs `epoll` **`186.1 tok/s`**（TTFT **`0.15s`**，命中 **`98.6%`**）。
+  - *44 GiB 无头 Linux VM 内存提醒*：开启 `ple-io=ram` 后模型 + OS 占 `~34 GiB`，剩余 `8.1 GiB`（扣除 `2.5 GiB` 安全线后内存对话缓存实际可用约 `5.5–6 GiB`）；若需 `14–16 GiB` 内存对话缓存请改回 `ple-io: "direct"` + `ple-row-cache: 2097152`。
+  - 若宿主机同时有 Windows 游戏机，可直接用 Proxmox 钩子实现自动交接（详见 [PVE 单卡双机自动交接指南](proxmox-linux-gpu-handoff.md)）。
 - **自动落盘**：休眠卸载或退出后自动写出 `81,940` 字节 `.prof` 热度表，下次唤醒优先加载。
 
 ### Windows 升级必避 2 个坑
