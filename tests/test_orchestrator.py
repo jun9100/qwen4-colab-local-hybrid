@@ -1,9 +1,12 @@
+import ast
 import datetime as dt
 import fcntl
 import http.server
 import importlib.util
 import json
 import os
+import re
+import socket
 import struct
 import subprocess
 import tempfile
@@ -222,19 +225,32 @@ class TestSchedulingAndSecurityHelpers(unittest.TestCase):
             orch.send_dedup_local_alert = orig_alert
 
     def test_profile_harvest_script_passes_bash_syntax_for_both_modes(self):
-        for flush_remote in (True, False):
-            script = orch.build_profile_harvest_script("/content/qwen4-l4.prof", flush_remote=flush_remote)
-            res = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("<<<PROF_B64_START>>>", script)
-            if flush_remote:
-                self.assertIn("/pause", script)
-                self.assertIn("pkill -TERM", script)
-            else:
-                self.assertNotIn("/pause", script)
+        paths = ["/content/qwen4-l4.prof", "/content/dir with spaces/prof $(id) 'a'.prof"]
+        for path in paths:
+            for flush_remote in (True, False):
+                script = orch.build_profile_harvest_script(path, flush_remote=flush_remote)
+                res = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("<<<PROF_B64_START>>>", script)
+                self.assertNotIn("127.0.0.1:8080", script)
+                if flush_remote:
+                    self.assertIn("http://127.0.0.1:18080/pause", script)
+                    self.assertIn("BEFORE=$(stat -c", script)
+                    self.assertIn("FLUSH_OK", script)
+                    self.assertIn("pkill -TERM", script)
+                    m = re.search(
+                        r"python3 - <<'PY_BASALT_FLUSH'\n(.*?)\nPY_BASALT_FLUSH",
+                        script,
+                        re.DOTALL,
+                    )
+                    self.assertIsNotNone(m)
+                    ast.parse(m.group(1))
+                else:
+                    self.assertNotIn("/pause", script)
 
-    def test_flush_colab_expert_profile_calls_loopback_pause_unload(self):
+    def test_flush_colab_expert_profile_handles_unload_states_errors_and_engine(self):
         seen = []
+        mode = {"status": 200, "body": b'{"paused":true,"unload":"unloaded"}'}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -244,10 +260,10 @@ class TestSchedulingAndSecurityHelpers(unittest.TestCase):
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length)
                 seen.append((self.path, self.headers.get("Authorization"), json.loads(raw.decode("utf-8"))))
-                self.send_response(200)
-                self.send_header("Content-Length", "11")
+                self.send_response(mode["status"])
+                self.send_header("Content-Length", str(len(mode["body"])))
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(mode["body"])
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = srv.server_address[1]
@@ -260,12 +276,73 @@ class TestSchedulingAndSecurityHelpers(unittest.TestCase):
                 "COLAB_BASALT_EXPERT_PROFILE_SAVE": "/content/qwen4-l4.prof",
                 "COLAB_BASALT_EXPERT_PROFILE_LOCAL": "/tmp/qwen4-l4.prof",
             }
-            self.assertTrue(orch.flush_colab_expert_profile(cfg, port))
-            self.assertEqual(seen, [("/pause", "Bearer test-bearer-key", {"unload": True})])
+            # 1) Confirmed unloaded
+            self.assertTrue(orch.flush_colab_expert_profile(cfg, port, engine="basalt-ada", tunnel_pid=os.getpid()))
+            self.assertEqual(seen[-1], ("/pause", "Bearer test-bearer-key", {"unload": True}))
+
+            # 2) Confirmed not loaded
+            mode["body"] = b'{"paused":true,"unload":"not loaded"}'
+            self.assertTrue(orch.flush_colab_expert_profile(cfg, port, engine="basalt-ada"))
+
+            # 3) Busy HTTP 200 must return False so remote SSH fallback runs
+            mode["body"] = b'{"paused":true,"unload":"busy"}'
+            self.assertFalse(orch.flush_colab_expert_profile(cfg, port, engine="basalt-ada"))
+
+            # 4) Non-JSON HTTP 200 must return False
+            mode["body"] = b"<html>ok</html>"
+            self.assertFalse(orch.flush_colab_expert_profile(cfg, port, engine="basalt-ada"))
+
+            # 5) Non-2xx returns False
+            mode["status"] = 503
+            mode["body"] = b'{"error":"draining"}'
+            self.assertFalse(orch.flush_colab_expert_profile(cfg, port, engine="basalt-ada"))
+
+            # 6) Fallback llama.cpp engine or dead tunnel_pid skips HTTP call entirely
+            before_count = len(seen)
+            self.assertFalse(orch.flush_colab_expert_profile(cfg, port, engine="llama.cpp"))
+            self.assertFalse(orch.flush_colab_expert_profile(cfg, port, engine="basalt-ada", tunnel_pid=999_999_999))
+            self.assertTrue(orch.flush_colab_expert_profile(cfg, port, dry_run=True, engine="basalt-ada"))
+            self.assertEqual(len(seen), before_count)
         finally:
             srv.shutdown()
             srv.server_close()
             t.join(timeout=5)
+
+        # 7) Dropped connection mid-response (http.client.RemoteDisconnected / HTTPException) must not raise
+        drop_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        drop_sock.bind(("127.0.0.1", 0))
+        drop_sock.listen(1)
+        drop_port = drop_sock.getsockname()[1]
+
+        def drop_once():
+            conn, _ = drop_sock.accept()
+            try:
+                conn.recv(4096)
+            finally:
+                conn.close()
+
+        dt_thread = threading.Thread(target=drop_once, daemon=True)
+        dt_thread.start()
+        try:
+            self.assertFalse(orch.flush_colab_expert_profile(cfg, drop_port, engine="basalt-ada"))
+        finally:
+            dt_thread.join(timeout=5)
+            drop_sock.close()
+
+    def test_harvest_colab_expert_profile_skips_non_basalt_engine(self):
+        cfg = {
+            "COLAB_ENGINE": "basalt-ada",
+            "COLAB_BASALT_EXPERT_PROFILE_SAVE": "/content/qwen4-l4.prof",
+            "COLAB_BASALT_EXPERT_PROFILE_LOCAL": "/tmp/qwen4-l4.prof",
+        }
+        called = []
+        orig_run = orch.run_colab
+        try:
+            orch.run_colab = lambda *a, **kw: called.append((a, kw))
+            self.assertFalse(orch.harvest_colab_expert_profile(cfg, "01", "qwen4-slot-a", engine="llama.cpp"))
+            self.assertEqual(called, [])
+        finally:
+            orch.run_colab = orig_run
 
     def test_file_lock_supports_non_blocking_and_bounded_wait(self):
         with tempfile.TemporaryDirectory() as td:
@@ -277,8 +354,20 @@ class TestSchedulingAndSecurityHelpers(unittest.TestCase):
                     with orch.file_lock(lock_path, wait_sec=0.0):
                         pass
 
+                t0 = time.monotonic()
+                with self.assertRaises(RuntimeError):
+                    with orch.file_lock(lock_path, wait_sec=0.25):
+                        pass
+                elapsed = time.monotonic() - t0
+                self.assertGreaterEqual(elapsed, 0.2)
+                self.assertLess(elapsed, 1.0)
+
+                with self.assertRaises(ValueError):
+                    with orch.file_lock(lock_path, wait_sec="bad"):  # type: ignore[arg-type]
+                        pass
+
                 def release_soon():
-                    time.sleep(0.3)
+                    time.sleep(0.25)
                     fcntl.flock(holder_fd, fcntl.LOCK_UN)
 
                 t = threading.Thread(target=release_soon, daemon=True)
