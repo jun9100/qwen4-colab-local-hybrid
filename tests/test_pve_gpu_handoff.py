@@ -215,6 +215,42 @@ class TestHandoffGuardsAndLifecycle(unittest.TestCase):
                 self.assertTrue(meta["stopped_linux"])
                 self.assertFalse(meta["forced_stop"])
 
+    def test_win_backup_lock_protects_running_linux_and_suppresses_webhook(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._make_cfg(td)
+            Path(cfg.pve_conf_dir, "103.conf").write_text(
+                "lock: backup\nmemory: 36864\nhostpci0: 0000:01:00,pcie=1,x-vga=1\n",
+                encoding="utf-8",
+            )
+
+            # Case 1: Linux VM running -> refuse temp backup KVM start without stopping Linux or setting win_wanted
+            with mock.patch.object(handoff, "vm_status", return_value="running"), \
+                 mock.patch.object(handoff, "stop_linux_vm_cleanly") as stop_mock:
+                rc = handoff.handle_win_pre_start(cfg)
+                self.assertEqual(rc, 1)
+                stop_mock.assert_not_called()
+                self.assertFalse(Path(cfg.win_wanted_file).exists())
+
+            # Case 2: Linux VM stopped & GPU free -> allow backup KVM start without handoff, suppress post-start webhook
+            with mock.patch.object(handoff, "vm_status", return_value="stopped"), \
+                 mock.patch.object(handoff, "stop_linux_vm_cleanly") as stop_mock, \
+                 mock.patch.object(handoff, "spawn_detached") as spawn_mock:
+                self.assertEqual(handoff.handle_win_pre_start(cfg), 0)
+                self.assertEqual(handoff.handle_win_post_start(cfg), 0)
+                stop_mock.assert_not_called()
+                spawn_mock.assert_not_called()
+                self.assertFalse(Path(cfg.win_wanted_file).exists())
+                self.assertFalse(Path(cfg.last_prestart_file).exists())
+
+            # Case 3: Normal Windows start (no backup lock) -> post-start emits Windows-started webhook
+            Path(cfg.pve_conf_dir, "103.conf").write_text(
+                "memory: 36864\nhostpci0: 0000:01:00,pcie=1,x-vga=1\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(handoff, "spawn_detached") as spawn_mock:
+                self.assertEqual(handoff.handle_win_post_start(cfg), 0)
+                spawn_mock.assert_called_once_with(cfg, "pve-gpu-notify-win", ["notify-win-started"])
+
     def test_return_to_linux_empty_health_url_notifies_immediately(self):
         received = []
 

@@ -79,7 +79,7 @@ sequenceDiagram
    - Windows 内部点“重启”不会退出 QEMU 进程，不会触发 `post-stop`；
    - 通过 PVE WebUI 点 `Reboot` 会创建 `/run/qemu-server/<WIN_VMID>.reboot`，脚本检测到该标记即放弃交还；
    - PVE 宿主机关机/重启时检测 `systemctl is-system-running == stopping` 与 `pve-guests.service == deactivating`，避免关机时反向拉起 Linux VM；
-   - 检测 `lock: backup / rollback / migrate`，防止备份快照期间误启 Linux VM。
+   - 检测 `lock: backup / rollback / migrate`：`post-stop` 期间不误启 Linux VM；`pre-start` 遇到 `lock: backup`（`vzdump` 备份关机态 Windows 拉起临时暂停 KVM）时若 Linux VM 正在运行则直接拒绝（绝不误停推理服务），若 Linux 已关机则静默放行并在 `post-start` 抑制「Windows 已开机」假通知。
 4. **锁不能跨越模型加载期，允许用户中途反悔**：
    - `return-to-linux` 仅在 `qm start <LINUX_VMID>` 期间持 `/run/gpu-handoff.lock`，启动后立即释放锁进入 `/health` 轮询；若在加载模型中途用户立刻又开了 Windows，监控循环检测到 `win_wanted` 标记后静默退出且不发过期通知。
 5. **关机超时兜底 + `flock` 句柄隔离**：
