@@ -57,7 +57,7 @@ flowchart LR
 - **Proxmox VE 单卡双机全自动交接**：在同一台 PVE 上把 RTX 5060 Ti 同时配置给 Windows 11 与无头 Linux VM，借助 [`scripts/proxmox/pve_gpu_handoff.py`](scripts/proxmox/pve_gpu_handoff.py) 钩子实现 **Windows 开机 `5.5s` 自动优雅停 Linux 让卡、Windows 关机 `52.5s` 自动交还并加载就绪、事件自动推 Webhook**（详见 [PVE 单卡双机自动交接指南](docs/proxmox-linux-gpu-handoff.md)）。
 - **夜间多轮生产实测**（Windows `6 GiB 内存 + 16 GiB 磁盘` 对话缓存）：平均耗时 `3.43s`，P50 `1.27s`，P50 TTFT **`0.08s`**。
 
-### 3. 十大高价值避坑总结（每一条都踩过真坑）
+### 3. 关键生产避坑总结（每一条都踩过真坑）
 
 1. **Colab L4 内存红线**：L4 虚拟机仅 `53 GiB` 内存且无 swap，**`conversation-cache-mib` 严禁超过 `16384`**（否则缓存满载后 OOM 强杀）；扩容应通过收紧上层客户端自动摘要阈值至 `128K`（保留 `256K` 硬上限）实现。
 2. **多并发缓存“死亡螺旋”**：高并发必须用 `conversation-cache-eviction: "lru"` + `min-tokens: 8192` + `slots: 16~24`，避免 `"value"` 淘汰模式下旧快照反复踢掉最新 100K+ 长对话。

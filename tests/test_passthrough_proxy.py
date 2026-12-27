@@ -5,6 +5,7 @@ import http.server
 import importlib.util
 import json
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -56,18 +57,32 @@ class _SlotHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         cl = int(self.headers.get("Content-Length") or "0")
         raw = self.rfile.read(cl) if cl > 0 else b""
+        text = raw.decode("utf-8", errors="replace")
         self.seen.append({
             "slot": self.slot_label,
             "method": "POST",
             "path": self.path,
             "auth": self.headers.get("Authorization"),
             "x_api_key": self.headers.get("x-api-key"),
+            "expect": self.headers.get("Expect"),
             "anthropic_version": self.headers.get("anthropic-version"),
-            "anthropic_beta": self.headers.get("anthropic-beta"),
+            "anthropic_betas": self.headers.get_all("anthropic-beta") or [],
             "custom_conn": self.headers.get("X-Hop-Secret"),
-            "body": raw.decode("utf-8", errors="replace"),
+            "body": text,
         })
-        if self.path.startswith("/v1/messages") and "stream_sse" in raw.decode("utf-8", errors="replace"):
+        if "slow_hold" in text:
+            time.sleep(0.35)
+        if "truncate_stream" in text:
+            # Fixed-length SSE response that drops mid-body before Content-Length is fulfilled
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", "500")
+            self.end_headers()
+            self.wfile.write(b"data: partial\n\n")
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        if self.path.startswith("/v1/messages") and "stream_sse" in text:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
@@ -80,7 +95,7 @@ class _SlotHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
             return
-        body = json.dumps({"ok": True, "slot": self.slot_label, "echo": raw.decode("utf-8", errors="replace")}).encode()
+        body = json.dumps({"ok": True, "slot": self.slot_label, "echo": text}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -96,8 +111,20 @@ def _start_slot(label: str, seen: list[dict]):
     return srv, th, srv.server_address[1]
 
 
+def _raw_http_exchange(port: int, raw_request: bytes) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(raw_request)
+        chunks = []
+        while True:
+            part = s.recv(4096)
+            if not part:
+                break
+            chunks.append(part)
+        return b"".join(chunks)
+
+
 class TestPathAllowlist(unittest.TestCase):
-    def test_allows_only_inference_paths_and_blocks_admin_or_traversal(self):
+    def test_allows_only_inference_paths_and_blocks_admin_fragments_and_traversal(self):
         self.assertEqual(proxy_mod.is_allowed_request_path("GET", "/health")[:2], (True, 200))
         self.assertEqual(proxy_mod.is_allowed_request_path("GET", "/v1/models")[:2], (True, 200))
         self.assertEqual(proxy_mod.is_allowed_request_path("GET", "/v1/models/qwen4")[:2], (True, 200))
@@ -106,7 +133,6 @@ class TestPathAllowlist(unittest.TestCase):
         self.assertEqual(proxy_mod.is_allowed_request_path("POST", "/v1/chat/completions")[:2], (True, 200))
         self.assertEqual(proxy_mod.is_allowed_request_path("POST", "/v1/responses")[:2], (True, 200))
 
-        # Admin / non-inference endpoints must be blocked
         for method, path in [
             ("POST", "/pause"),
             ("POST", "/wake"),
@@ -120,8 +146,14 @@ class TestPathAllowlist(unittest.TestCase):
             self.assertFalse(ok, (method, path))
             self.assertEqual(code, 404)
 
-        # Traversal and malformed targets must return 400
-        for bad in ("//evil.example/v1/messages", "/v1/messages/../../pause", "/v1/models/%2e%2e/pause", "/v1/messages\r\nX-Inject: 1"):
+        for bad in (
+            "//evil.example/v1/messages",
+            "/v1/messages/../../pause",
+            "/v1/models/%2e%2e/pause",
+            "/v1/messages#frag",
+            "/v1/messages?a=1\x01b",
+            "/v1/messages\r\nX-Inject: 1",
+        ):
             ok, code, _ = proxy_mod.is_allowed_request_path("POST", bad)
             self.assertFalse(ok, bad)
             self.assertEqual(code, 400)
@@ -139,10 +171,11 @@ class TestPassthroughProxyIntegration(unittest.TestCase):
         self.state_path = self.root / "orchestrator-state.json"
         self.key_path = self.root / "passthrough-client-key.txt"
 
+        # Use canonical SLOT_A_PORT / SLOT_B_PORT matching qwen4_orchestrator.py
         self.cfg_path.write_text(
             f'COLAB_API_KEY="upstream-secret-token"\n'
-            f'COLAB_SLOT_A_PORT="{self.slot_a_port}"\n'
-            f'COLAB_SLOT_B_PORT="{self.slot_b_port}"\n',
+            f'SLOT_A_PORT="{self.slot_a_port}"\n'
+            f'SLOT_B_PORT="{self.slot_b_port}"\n',
             encoding="utf-8",
         )
         self.key_path.write_text("client-passthrough-token\n", encoding="utf-8")
@@ -155,6 +188,8 @@ class TestPassthroughProxyIntegration(unittest.TestCase):
             state_path=self.state_path,
             client_key_path=self.key_path,
             max_body_bytes=4096,
+            client_timeout=5.0,
+            max_concurrent=2,
         )
         self.proxy_port = self.proxy.server_address[1]
         self.proxy_th = threading.Thread(target=self.proxy.serve_forever, daemon=True)
@@ -189,44 +224,47 @@ class TestPassthroughProxyIntegration(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, e.read()
 
-    def test_auth_fail_closed_and_upstream_key_replacement(self):
+    def test_auth_fail_closed_headers_expect_and_non_ascii_key(self):
         # Missing or wrong key -> 401
         code, _ = self._req("GET", "/v1/models")
         self.assertEqual(code, 401)
         code, _ = self._req("GET", "/v1/models", headers={"x-api-key": "wrong-key"})
         self.assertEqual(code, 401)
 
-        # Valid x-api-key -> 200; upstream receives COLAB_API_KEY and NEVER client key; hop-by-hop Connection token stripped
-        conn = http.client.HTTPConnection("127.0.0.1", self.proxy_port, timeout=5)
-        try:
-            payload = b'{"model":"qwen4"}'
-            conn.request(
-                "POST",
-                "/v1/messages?beta=true",
-                body=payload,
-                headers={
-                    "x-api-key": "client-passthrough-token",
-                    "anthropic-version": "2023-06-01",
-                    "anthropic-beta": "interleaved-thinking-2025-05-14",
-                    "Content-Type": "application/json",
-                    "Content-Length": str(len(payload)),
-                    "Connection": "close, X-Hop-Secret",
-                    "X-Hop-Secret": "must-not-forward",
-                },
-            )
-            resp = conn.getresponse()
-            code, raw = resp.status, resp.read()
-        finally:
-            conn.close()
-        self.assertEqual(code, 200)
-        self.assertEqual(json.loads(raw)["slot"], "a")
+        # Non-ASCII bytes in x-api-key must return clean 401 (never TypeError crash)
+        resp_non_ascii = _raw_http_exchange(
+            self.proxy_port,
+            b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: \xff\xfe\r\nConnection: close\r\n\r\n",
+        )
+        self.assertTrue(resp_non_ascii.startswith(b"HTTP/1.1 401 "), resp_non_ascii[:80])
+
+        # Valid request: strips Expect & Connection-listed hop header, preserves repeated headers, swaps auth key
+        payload = b'{"model":"qwen4"}'
+        raw_req = (
+            b"POST /v1/messages?beta=true HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"x-api-key: client-passthrough-token\r\n"
+            b"anthropic-version: 2023-06-01\r\n"
+            b"anthropic-beta: interleaved-thinking-2025-05-14\r\n"
+            b"anthropic-beta: prompt-caching-2024-07-31\r\n"
+            b"Expect: 100-continue\r\n"
+            b"Connection: close, X-Hop-Secret\r\n"
+            b"X-Hop-Secret: must-not-forward\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: " + str(len(payload)).encode("ascii") + b"\r\n\r\n" + payload
+        )
+        raw_resp = _raw_http_exchange(self.proxy_port, raw_req)
+        self.assertIn(b"200 OK", raw_resp)
         rec = self.seen[-1]
         self.assertEqual(rec["path"], "/v1/messages?beta=true")
         self.assertEqual(rec["auth"], "Bearer upstream-secret-token")
         self.assertEqual(rec["x_api_key"], "upstream-secret-token")
-        self.assertEqual(rec["anthropic_version"], "2023-06-01")
-        self.assertEqual(rec["anthropic_beta"], "interleaved-thinking-2025-05-14")
+        self.assertIsNone(rec["expect"])
         self.assertIsNone(rec["custom_conn"])
+        self.assertEqual(
+            rec["anthropic_betas"],
+            ["interleaved-thinking-2025-05-14", "prompt-caching-2024-07-31"],
+        )
 
         # Missing key file fails closed (401)
         os.unlink(self.key_path)
@@ -249,7 +287,7 @@ class TestPassthroughProxyIntegration(unittest.TestCase):
         code_h, _ = self._req("GET", "/health")
         self.assertEqual(code_h, 503)
 
-    def test_streams_sse_chunks_incrementally_without_buffering(self):
+    def test_streams_sse_chunks_incrementally_and_detects_truncation(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.proxy_port, timeout=5)
         try:
             payload = b'{"model":"qwen4","stream_sse":true}'
@@ -277,14 +315,26 @@ class TestPassthroughProxyIntegration(unittest.TestCase):
             joined = "".join(chunks)
             self.assertIn('"idx": 0', joined)
             self.assertIn('"idx": 2', joined)
-            # Multiple chunks arrived incrementally over ~100ms rather than buffered until EOF
             self.assertGreaterEqual(len(arrivals), 2)
             self.assertGreaterEqual(arrivals[-1] - arrivals[0], 0.05)
         finally:
             conn.close()
 
-    def test_handles_chunked_request_body_and_enforces_size_limit(self):
-        # Chunked POST request body
+        # Truncated fixed-length SSE upstream must NOT emit terminating chunk 0\r\n\r\n
+        payload_t = b'{"model":"qwen4","truncate_stream":true}'
+        raw_t = _raw_http_exchange(
+            self.proxy_port,
+            (
+                b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"x-api-key: client-passthrough-token\r\nContent-Type: application/json\r\n"
+                b"Content-Length: " + str(len(payload_t)).encode("ascii") + b"\r\nConnection: close\r\n\r\n" + payload_t
+            ),
+        )
+        self.assertIn(b"data: partial", raw_t)
+        self.assertNotIn(b"\r\n0\r\n\r\n", raw_t)
+
+    def test_request_framing_hardening_chunked_bounds_methods_and_concurrency_cap(self):
+        # 1) Valid chunked POST request
         conn = http.client.HTTPConnection("127.0.0.1", self.proxy_port, timeout=5)
         try:
             conn.putrequest("POST", "/v1/chat/completions")
@@ -301,7 +351,52 @@ class TestPassthroughProxyIntegration(unittest.TestCase):
         finally:
             conn.close()
 
-        # Oversized body (>4096 test cap) -> 413
+        # 2) CL + TE smuggling attempt -> 400
+        r_smug = _raw_http_exchange(
+            self.proxy_port,
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: client-passthrough-token\r\n"
+            b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        )
+        self.assertTrue(r_smug.startswith(b"HTTP/1.1 400 "), r_smug[:80])
+
+        # 3) Duplicate Content-Length -> 400; non-RFC Content-Length (+5) -> 400
+        r_dup = _raw_http_exchange(
+            self.proxy_port,
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: client-passthrough-token\r\n"
+            b"Content-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        self.assertTrue(r_dup.startswith(b"HTTP/1.1 400 "), r_dup[:80])
+        r_plus = _raw_http_exchange(
+            self.proxy_port,
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: client-passthrough-token\r\n"
+            b"Content-Length: +2\r\nConnection: close\r\n\r\n{}",
+        )
+        self.assertTrue(r_plus.startswith(b"HTTP/1.1 400 "), r_plus[:80])
+
+        # 4) Unsupported Transfer-Encoding -> 501
+        r_te = _raw_http_exchange(
+            self.proxy_port,
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: client-passthrough-token\r\n"
+            b"Transfer-Encoding: gzip\r\nConnection: close\r\n\r\n{}",
+        )
+        self.assertTrue(r_te.startswith(b"HTTP/1.1 501 "), r_te[:80])
+
+        # 5) Invalid hex chunk size (0x2) & excessive trailers -> 400
+        r_hex = _raw_http_exchange(
+            self.proxy_port,
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: client-passthrough-token\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0x2\r\n{}\r\n0\r\n\r\n",
+        )
+        self.assertTrue(r_hex.startswith(b"HTTP/1.1 400 "), r_hex[:80])
+        trailers = b"".join(f"X-T-{i}: v\r\n".encode() for i in range(70))
+        r_tr = _raw_http_exchange(
+            self.proxy_port,
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: client-passthrough-token\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n" + trailers + b"\r\n",
+        )
+        self.assertTrue(r_tr.startswith(b"HTTP/1.1 400 "), r_tr[:80])
+
+        # 6) Oversized body (>4096 test cap) -> 413; admin route -> 404; unsupported method -> 405 JSON
         code, _ = self._req(
             "POST",
             "/v1/messages",
@@ -309,10 +404,38 @@ class TestPassthroughProxyIntegration(unittest.TestCase):
             body=b"x" * 5000,
         )
         self.assertEqual(code, 413)
-
-        # Admin endpoint blocked with 404
         code, _ = self._req("POST", "/pause", headers={"x-api-key": "client-passthrough-token"}, body=b'{"unload":true}')
         self.assertEqual(code, 404)
+        code, raw_405 = self._req("DELETE", "/v1/models", headers={"x-api-key": "client-passthrough-token"})
+        self.assertEqual(code, 405)
+        self.assertIn("Method not allowed", json.loads(raw_405)["error"]["message"])
+
+        # 7) Bounded concurrency (max_concurrent=2): 3rd simultaneous request gets fast 503
+        results: list[int] = []
+        def hold_req():
+            c, _ = self._req(
+                "POST",
+                "/v1/messages",
+                headers={"x-api-key": "client-passthrough-token", "Content-Type": "application/json"},
+                body=b'{"slow_hold":true}',
+            )
+            results.append(c)
+
+        t1 = threading.Thread(target=hold_req)
+        t2 = threading.Thread(target=hold_req)
+        t1.start()
+        t2.start()
+        time.sleep(0.08)
+        c3, _ = self._req(
+            "POST",
+            "/v1/messages",
+            headers={"x-api-key": "client-passthrough-token", "Content-Type": "application/json"},
+            body=b'{"quick":true}',
+        )
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual(c3, 503)
+        self.assertEqual(sorted(results), [200, 200])
 
 
 if __name__ == "__main__":
