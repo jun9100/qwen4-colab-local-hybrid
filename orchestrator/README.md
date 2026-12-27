@@ -2,9 +2,10 @@
 
 This directory ships the sanitized, pure-stdlib Python runtime components used in our production **Qwen4-35B-A3B** hybrid setup:
 
-1. [`qwen4_orchestrator.py`](qwen4_orchestrator.py) — Runs on a low-power Linux/NAS host to manage a Google Colab L4 account pool, dual-slot SSH tunnels, off-peak rotation, learned expert-profile carry-over, Sub2API traffic handoffs, optional local GPU scheduling (both Windows `llm-ctl` mode and headless Linux VM mode when `LLM_CTL_URL=""`), and HMAC-SHA256 webhooks.
-2. [`../scripts/proxmox/pve_gpu_handoff.py`](../scripts/proxmox/pve_gpu_handoff.py) — Optional Proxmox VE hookscript engine that shares one physical GPU between a priority Windows 11 gaming VM and a headless Ubuntu Basalt VM with webhook alerts (recommended on Proxmox hosts instead of running Basalt inside Windows).
-3. [`../scripts/windows/llm_ctl.py`](../scripts/windows/llm_ctl.py) — Optional companion daemon for single-VM Windows desktop/gaming GPU hosts. Detects active games (by process path and VRAM threshold), honors quiet hours, and unloads Basalt on demand without fighting desktop usage.
+1. [`qwen4_orchestrator.py`](qwen4_orchestrator.py) — Runs on a low-power Linux/NAS host to manage a Google Colab L4 account pool, dual-slot SSH tunnels (with `-C` zlib compression enabled by default), off-peak rotation, learned expert-profile carry-over, Sub2API traffic handoffs, optional local GPU scheduling (both Windows `llm-ctl` mode and headless Linux VM mode when `LLM_CTL_URL=""`), and HMAC-SHA256 webhooks.
+2. [`qwen4_passthrough_proxy.py`](qwen4_passthrough_proxy.py) — Optional zero-translation HTTP/1.1 streaming passthrough proxy (`:18087`) that tracks `orchestrator-state.json` across `slot-a`/`slot-b` rotations so native Anthropic clients (such as Claude Code / Magpie) can call Basalt-Ada's `/v1/messages` directly without intermediate `Anthropic → Chat → Responses` double-translation or SSE buffering.
+3. [`../scripts/proxmox/pve_gpu_handoff.py`](../scripts/proxmox/pve_gpu_handoff.py) — Optional Proxmox VE hookscript engine that shares one physical GPU between a priority Windows 11 gaming VM and a headless Ubuntu Basalt VM with webhook alerts (recommended on Proxmox hosts instead of running Basalt inside Windows).
+4. [`../scripts/windows/llm_ctl.py`](../scripts/windows/llm_ctl.py) — Optional companion daemon for single-VM Windows desktop/gaming GPU hosts. Detects active games (by process path and VRAM threshold), honors quiet hours, and unloads Basalt on demand without fighting desktop usage.
 
 ---
 
@@ -44,6 +45,27 @@ sudo systemctl enable --now qwen4-orchestrator-reconcile.timer qwen4-orchestrato
 ```
 
 > **Note:** `qwen4-orchestrator-reconcile.service` intentionally sets `KillMode=process` and `TimeoutStartSec=1800` so detached SSH tunnels survive oneshot exits and multi-account failover never gets killed mid-handoff.
+
+---
+
+## Optional: Zero-Translation Native `/v1/messages` Passthrough Proxy (`qwen4_passthrough_proxy.py`)
+
+If you connect native Anthropic clients (e.g. Claude Code / Magpie) to your Colab L4 pool alongside an OpenAI-protocol gateway like Sub2API, routing `/v1/messages` through an OpenAI-only gateway causes `Anthropic → Chat Completions → Responses` double-translation and SSE buffering (+1.6–2.0s TTFT per turn).
+
+`qwen4_passthrough_proxy.py` exposes only allowlisted inference routes (`GET /health`, `GET /v1/models`, `POST /v1/messages`, `/v1/messages/count_tokens`, `/v1/chat/completions`, `/v1/responses`), blocks Basalt admin routes (`/pause`, `/wake`, `/status`, `/metrics`), authenticates clients with a dedicated key (keeping `COLAB_API_KEY` local to the host), and follows `orchestrator-state.json` across `slot-a` / `slot-b` hot swaps automatically:
+
+```sh
+sudo cp orchestrator/qwen4_passthrough_proxy.py /srv/colab-pool/qwen4_passthrough_proxy.py
+sudo chmod 755 /srv/colab-pool/qwen4_passthrough_proxy.py
+python3 -c 'import secrets; print("sk-pt-" + secrets.token_hex(24))' | sudo tee /srv/colab-pool/passthrough-client-key.txt >/dev/null
+sudo chmod 600 /srv/colab-pool/passthrough-client-key.txt
+sudo cp deploy/systemd/qwen4-passthrough-proxy.service.example /etc/systemd/system/qwen4-passthrough-proxy.service
+# Edit QWEN4_PASSTHROUGH_BIND (default 127.0.0.1; set to your trusted LAN IP if calling from another LAN machine)
+sudo systemctl daemon-reload
+sudo systemctl enable --now qwen4-passthrough-proxy.service
+```
+
+Combined with `COLAB_SSH_COMPRESSION="true"` (default `-C` on SSH tunnels), our live 220K-context (`800 KB`) benchmark cut upload latency from `1,987ms → 253ms` (`7.9×`) and native `/v1/messages` TTFT from `2.3–4.2s → 0.31s`.
 
 ---
 

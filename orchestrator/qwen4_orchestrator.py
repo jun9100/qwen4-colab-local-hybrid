@@ -1978,8 +1978,10 @@ def start_ssh_tunnel(
             f"{shlex.quote(binary)} --auth=adc --config {shlex.quote(str(sessions_file))} "
             f"ssh --proxy-mode {force_flag}-s {shlex.quote(session_name)}"
         )
-    cmd = [
-        "ssh", "-N",
+    cmd = ["ssh", "-N"]
+    if cfg_bool(cfg, "COLAB_SSH_COMPRESSION", True):
+        cmd.append("-C")
+    cmd.extend([
         "-L", f"127.0.0.1:{local_port}:127.0.0.1:{COLAB_REMOTE_SERVER_PORT}",
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=20",
@@ -1990,7 +1992,7 @@ def start_ssh_tunnel(
         "-o", "ExitOnForwardFailure=yes",
         "-o", f"ProxyCommand={proxy_cmd}",
         "root@colab",
-    ]
+    ])
     if dry_run:
         log(f"[dry-run] ssh tunnel: {shlex.join(cmd)}")
         return 99999

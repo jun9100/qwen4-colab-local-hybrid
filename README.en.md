@@ -72,6 +72,7 @@ flowchart LR
 8. **Gateway Concurrency vs GPU Slots**: Keep `max-running: 2` on the GPU, but set gateway account concurrency `>= max concurrent bots` (e.g. `30`) so bursts queue cleanly in Basalt's FIFO queue instead of throwing `429`.
 9. **`Basalt /health` Returns HTTP 200 While Loading**: Always parse JSON and require `loaded === true && !paused` before routing traffic.
 10. **Engine Versions**: Upgrade Blackwell (`sm_120`, RTX 5060 Ti) to **`Basalt v0.11.0`** (remember to place `cublas64_13.dll` & `cublasLt64_13.dll` in `bin\`); keep Ada (`sm_89`, Colab L4) on **`Basalt-Ada v0.10.0-ada.2`** until `v0.11.0-ada.3` lands L2 prefetch (`#205`), INT8 prefill (`#206`), and resolves tight-VRAM issue `#200`.
+11. **SSH Tunnel Compression & Native `/v1/messages` Passthrough**: Enabling `-C` zlib compression on Colab SSH tunnels (`COLAB_SSH_COMPRESSION="true"`, default on) cuts 220K-context (`800 KB` JSON) upload latency from **`1,987ms → 253ms` (7.9× faster)**. Pairing it with the optional zero-translation proxy [`orchestrator/qwen4_passthrough_proxy.py`](orchestrator/qwen4_passthrough_proxy.py) lets native Anthropic clients (e.g. Claude Code) hit Basalt's `/v1/messages` directly without `Anthropic → Chat → Responses` double-translation or SSE buffering, cutting live TTFT from `2.3–4.2s` down to **`0.31s`**.
 
 ---
 
@@ -80,7 +81,7 @@ flowchart LR
 - [`docs/deployment-and-tuning-guide.en.md`](docs/deployment-and-tuning-guide.en.md) / [`docs/deployment-and-tuning-guide.md`](docs/deployment-and-tuning-guide.md) — Full deployment, off-peak rotation, failover, proxy stability, and troubleshooting handbook (English & Chinese)
 - [`docs/basalt-tuning-cheatsheet.en.md`](docs/basalt-tuning-cheatsheet.en.md) / [`docs/basalt-tuning-cheatsheet.md`](docs/basalt-tuning-cheatsheet.md) — Side-by-side RTX 5060 Ti 16GB (Linux & Windows) vs Colab L4 24GB tuning & version roadmap (English & Chinese)
 - [`docs/proxmox-linux-gpu-handoff.en.md`](docs/proxmox-linux-gpu-handoff.en.md) / [`docs/proxmox-linux-gpu-handoff.md`](docs/proxmox-linux-gpu-handoff.md) — Proxmox VE automatic single-GPU handoff between a headless Linux Basalt VM and a Windows 11 gaming VM, with webhook alerts
-- [`orchestrator/qwen4_orchestrator.py`](orchestrator/qwen4_orchestrator.py) & [`orchestrator/README.md`](orchestrator/README.md) — Pure-stdlib Colab L4 / hybrid / headless-Linux orchestrator + `deploy/systemd/` units
+- [`orchestrator/qwen4_orchestrator.py`](orchestrator/qwen4_orchestrator.py), [`orchestrator/qwen4_passthrough_proxy.py`](orchestrator/qwen4_passthrough_proxy.py) & [`orchestrator/README.md`](orchestrator/README.md) — Pure-stdlib Colab L4 / hybrid / headless-Linux orchestrator (with `-C` SSH compression), zero-translation streaming `/v1/messages` passthrough proxy, and `deploy/systemd/` units
 - [`scripts/proxmox/pve_gpu_handoff.py`](scripts/proxmox/pve_gpu_handoff.py) & [`scripts/proxmox/switch-gpu.sh`](scripts/proxmox/switch-gpu.sh) — Proxmox VE hookscript handoff engine & CLI
 - [`scripts/windows/llm_ctl.py`](scripts/windows/llm_ctl.py) & [`scripts/windows/game-mode.example.ps1`](scripts/windows/game-mode.example.ps1) — Optional Windows GPU yield daemon for single-VM Windows gaming hosts
 
