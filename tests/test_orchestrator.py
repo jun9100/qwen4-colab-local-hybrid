@@ -1,9 +1,14 @@
 import datetime as dt
+import fcntl
+import http.server
 import importlib.util
+import json
 import os
 import struct
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -215,6 +220,79 @@ class TestSchedulingAndSecurityHelpers(unittest.TestCase):
         finally:
             orch.local_basalt_health = orig_health
             orch.send_dedup_local_alert = orig_alert
+
+    def test_profile_harvest_script_passes_bash_syntax_for_both_modes(self):
+        for flush_remote in (True, False):
+            script = orch.build_profile_harvest_script("/content/qwen4-l4.prof", flush_remote=flush_remote)
+            res = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("<<<PROF_B64_START>>>", script)
+            if flush_remote:
+                self.assertIn("/pause", script)
+                self.assertIn("pkill -TERM", script)
+            else:
+                self.assertNotIn("/pause", script)
+
+    def test_flush_colab_expert_profile_calls_loopback_pause_unload(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                seen.append((self.path, self.headers.get("Authorization"), json.loads(raw.decode("utf-8"))))
+                self.send_response(200)
+                self.send_header("Content-Length", "11")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            cfg = {
+                "COLAB_ENGINE": "basalt-ada",
+                "COLAB_API_KEY": "test-bearer-key",
+                "COLAB_BASALT_EXPERT_PROFILE_SAVE": "/content/qwen4-l4.prof",
+                "COLAB_BASALT_EXPERT_PROFILE_LOCAL": "/tmp/qwen4-l4.prof",
+            }
+            self.assertTrue(orch.flush_colab_expert_profile(cfg, port))
+            self.assertEqual(seen, [("/pause", "Bearer test-bearer-key", {"unload": True})])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5)
+
+    def test_file_lock_supports_non_blocking_and_bounded_wait(self):
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "orchestrator.lock"
+            holder_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with self.assertRaises(RuntimeError):
+                    with orch.file_lock(lock_path, wait_sec=0.0):
+                        pass
+
+                def release_soon():
+                    time.sleep(0.3)
+                    fcntl.flock(holder_fd, fcntl.LOCK_UN)
+
+                t = threading.Thread(target=release_soon, daemon=True)
+                t.start()
+                with orch.file_lock(lock_path, wait_sec=3.0):
+                    acquired = True
+                t.join(timeout=5)
+                self.assertTrue(acquired)
+            finally:
+                try:
+                    fcntl.flock(holder_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(holder_fd)
 
 
 if __name__ == "__main__":
