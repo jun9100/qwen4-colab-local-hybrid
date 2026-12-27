@@ -18,6 +18,7 @@ import fcntl
 import gzip
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import os
@@ -41,6 +42,7 @@ from typing import Any
 DEFAULT_CONFIG_PATH = Path("/srv/colab-pool/config.env")
 DEFAULT_CTL_URL = "http://127.0.0.1:18086"
 DEFAULT_CTL_TOKEN_FILE = "/srv/colab-pool/ctl-token"
+COLAB_REMOTE_SERVER_PORT = 18080
 SCHEMA_VERSION = 1
 _LOCAL_TUNNEL_PROCS: dict[int, subprocess.Popen[Any]] = {}
 _LOCAL_TUNNEL_EXIT_CODES: dict[int, int | None] = {}
@@ -299,14 +301,24 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
 
 
 @contextmanager
-def file_lock(lock_path: Path):
+def file_lock(lock_path: Path, *, wait_sec: float = 0.0):
+    wait = max(0.0, float(wait_sec))
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + wait
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise RuntimeError(f"Another orchestrator instance holds lock: {lock_path}") from None
+                time.sleep(min(0.5, remaining))
+    except BaseException:
         os.close(fd)
-        raise RuntimeError(f"Another orchestrator instance holds lock: {lock_path}")
+        raise
     try:
         yield
     finally:
@@ -887,7 +899,7 @@ def http_json(
             return exc.code, json.loads(text), text
         except ValueError:
             return exc.code, None, text
-    except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, RuntimeError) as exc:
         return 0, None, str(exc)
 
 
@@ -1485,7 +1497,7 @@ fi
 if command -v setsid >/dev/null 2>&1; then
   setsid nohup env LD_LIBRARY_PATH="/content/llama-bin:${{LD_LIBRARY_PATH:-}}" "$LLAMA_BIN" \\
   -m "$MODEL_FILE" \\
-  --host 127.0.0.1 --port 18080 \\
+  --host 127.0.0.1 --port {COLAB_REMOTE_SERVER_PORT} \\
   --alias {alias} \\
 {api_key_flag}  --jinja \\
   -ngl 99 -c {ctx} -np {np_slots} -ctk {kv} -ctv {kv} \\
@@ -1495,7 +1507,7 @@ if command -v setsid >/dev/null 2>&1; then
 else
   nohup env LD_LIBRARY_PATH="/content/llama-bin:${{LD_LIBRARY_PATH:-}}" "$LLAMA_BIN" \\
   -m "$MODEL_FILE" \\
-  --host 127.0.0.1 --port 18080 \\
+  --host 127.0.0.1 --port {COLAB_REMOTE_SERVER_PORT} \\
   --alias {alias} \\
 {api_key_flag}  --jinja \\
   -ngl 99 -c {ctx} -np {np_slots} -ctk {kv} -ctv {kv} \\
@@ -1532,48 +1544,171 @@ def validate_expert_profile_bytes(raw: bytes) -> tuple[bool, str]:
     return True, f"v{version} {nl}x{ne} ranked={n_ranked}/{want} ({len(raw)} bytes)"
 
 
+def _pause_response_confirmed_unload(code: int, data: Any) -> bool:
+    """Return True when Basalt POST /pause {'unload': True} confirms unload completion."""
+    if not (200 <= code < 300) or not isinstance(data, dict):
+        return False
+    if "unload" in data:
+        return data.get("unload") in ("unloaded", "not loaded")
+    return True
+
+
+def flush_colab_expert_profile(
+    cfg: dict[str, str],
+    port: int | None,
+    *,
+    dry_run: bool = False,
+    engine: str | None = None,
+    tunnel_pid: int | None = None,
+) -> bool:
+    """Ask an outgoing Basalt-Ada instance to unload via POST /pause so expert-profile-save flushes cleanly."""
+    try:
+        effective_engine = (engine or colab_engine_from(cfg)).strip().lower()
+        if effective_engine not in ("basalt", "basalt-ada", "basalt_ada") or not port:
+            return False
+        remote_path = cfg.get("COLAB_BASALT_EXPERT_PROFILE_SAVE", "/content/qwen4-l4.prof").strip()
+        local_path = cfg.get("COLAB_BASALT_EXPERT_PROFILE_LOCAL", "/srv/colab-pool/qwen4-l4.prof").strip()
+        if not remote_path or not local_path:
+            return False
+        if dry_run:
+            log(f"[dry-run] would flush Basalt expert profile via http://127.0.0.1:{port}/pause")
+            return True
+        if tunnel_pid is not None and not is_tunnel_pid_alive(tunnel_pid):
+            log(f"Local tunnel pid {tunnel_pid} (:{port}) already exited; skipping local /pause flush and using remote SSH fallback")
+            return False
+        code, data, _ = http_json(
+            f"http://127.0.0.1:{port}/pause",
+            method="POST",
+            token=cfg.get("COLAB_API_KEY", "").strip(),
+            auth_header="bearer",
+            body={"unload": True},
+            timeout=25,
+        )
+        if _pause_response_confirmed_unload(code, data):
+            log(f"Flushed outgoing Basalt expert profile via local tunnel :{port} (/pause unload)")
+            return True
+        unload_state = data.get("unload") if isinstance(data, dict) else None
+        if 200 <= code < 300 and unload_state is not None:
+            log(f"Local tunnel :{port} /pause returned HTTP {code} with unload={unload_state!r}; will retry flush over remote SSH")
+        else:
+            log(f"Local tunnel :{port} /pause flush returned HTTP {code}; will retry flush over remote SSH")
+        return False
+    except Exception as exc:
+        log(f"Local tunnel :{port} /pause flush failed (non-fatal): {exc}")
+        return False
+
+
+def build_profile_harvest_script(remote_path: str, *, flush_remote: bool = True) -> str:
+    """Build remote bash snippet that triggers Basalt /pause unload (when needed) before streaming .prof."""
+    q_remote = shlex.quote(remote_path)
+    lines: list[str] = []
+    if flush_remote:
+        pause_url = f"http://127.0.0.1:{COLAB_REMOTE_SERVER_PORT}/pause"
+        lines.extend([
+            f"BEFORE=$(stat -c '%Y:%y:%i:%s' {q_remote} 2>/dev/null || echo missing)",
+            "FLUSH_OK=0",
+            "if python3 - <<'PY_BASALT_FLUSH'",
+            "import json, sys, time, urllib.request",
+            "try:",
+            "    key = open('/content/basalt-api-key', 'r', encoding='utf-8').read().strip()",
+            "except OSError:",
+            "    key = ''",
+            "hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json'}",
+            "if key:",
+            "    hdrs['Authorization'] = f'Bearer {key}'",
+            "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))",
+            "for attempt in range(3):",
+            "    try:",
+            f"        req = urllib.request.Request({pause_url!r}, data=b'{{\"unload\":true}}', method='POST', headers=hdrs)",
+            "        with opener.open(req, timeout=15) as resp:",
+            "            body = resp.read().decode('utf-8', errors='replace')",
+            "            status = getattr(resp, 'status', 200)",
+            "    except Exception:",
+            "        sys.exit(1)",
+            "    if not (200 <= status < 300):",
+            "        sys.exit(1)",
+            "    try:",
+            "        data = json.loads(body)",
+            "    except ValueError:",
+            "        sys.exit(1)",
+            "    if not isinstance(data, dict):",
+            "        sys.exit(1)",
+            "    unload = data.get('unload')",
+            "    if unload is None or unload in ('unloaded', 'not loaded'):",
+            "        sys.exit(0)",
+            "    if attempt < 2:",
+            "        time.sleep(2)",
+            "sys.exit(1)",
+            "PY_BASALT_FLUSH",
+            "then",
+            "  FLUSH_OK=1",
+            "fi",
+            'if [ "$FLUSH_OK" -eq 1 ]; then',
+            "  for _ in 1 2 3; do",
+            f"    AFTER=$(stat -c '%Y:%y:%i:%s' {q_remote} 2>/dev/null || echo missing)",
+            f'    if [ -s {q_remote} ] && [ "$AFTER" != "$BEFORE" ]; then break; fi',
+            "    sleep 1",
+            "  done",
+            "else",
+            "  pkill -TERM -f '/content/basalt-ada/.*[b]asalt|[s]erve\\.server|/[b]asalt ' 2>/dev/null || true",
+            "  for _ in 1 2 3 4 5 6; do",
+            "    if ! pgrep -f '/content/basalt-ada/.*[b]asalt|[s]erve\\.server|/[b]asalt ' >/dev/null 2>&1; then break; fi",
+            "    sleep 1",
+            "  done",
+            "fi",
+        ])
+    else:
+        lines.append(f"for _ in 1 2 3; do [ -s {q_remote} ] && break; sleep 1; done")
+    lines.extend([
+        f"if [ -s {q_remote} ]; then",
+        "  printf '<<<PROF_B64_START>>>'",
+        f"  gzip -c {q_remote} | base64 | tr -d '\\n'",
+        "  printf '<<<PROF_B64_END>>>\\n'",
+        "fi",
+    ])
+    return "\n".join(lines) + "\n"
+
+
 def harvest_colab_expert_profile(
     cfg: dict[str, str],
     acc_id: str,
     session_name: str,
     *,
     dry_run: bool = False,
+    already_flushed: bool = False,
+    engine: str | None = None,
 ) -> bool:
     """Best-effort pull of learned Basalt expert profile before stopping an outgoing Colab session."""
-    if colab_engine_from(cfg) != "basalt-ada":
-        return False
-    remote_path = cfg.get("COLAB_BASALT_EXPERT_PROFILE_SAVE", "/content/qwen4-l4.prof").strip()
-    local_path = cfg.get("COLAB_BASALT_EXPERT_PROFILE_LOCAL", "/srv/colab-pool/qwen4-l4.prof").strip()
-    if not remote_path or not local_path:
-        return False
-    if dry_run:
-        log(f"[dry-run] would harvest expert profile {remote_path} from acc-{acc_id}/{session_name} -> {local_path}")
-        return True
     try:
-        q_remote = shlex.quote(remote_path)
-        cmd_body = (
-            f"if [ -s {q_remote} ]; then "
-            "printf '<<<PROF_B64_START>>>'; "
-            f"gzip -c {q_remote} | base64 | tr -d '\\n'; "
-            "printf '<<<PROF_B64_END>>>\\n'; "
-            "fi"
-        )
+        effective_engine = (engine or colab_engine_from(cfg)).strip().lower()
+        if effective_engine not in ("basalt", "basalt-ada", "basalt_ada"):
+            return False
+        remote_path = cfg.get("COLAB_BASALT_EXPERT_PROFILE_SAVE", "/content/qwen4-l4.prof").strip()
+        local_path = cfg.get("COLAB_BASALT_EXPERT_PROFILE_LOCAL", "/srv/colab-pool/qwen4-l4.prof").strip()
+        if not remote_path or not local_path:
+            return False
+        if dry_run:
+            log(f"[dry-run] would harvest expert profile {remote_path} from acc-{acc_id}/{session_name} -> {local_path}")
+            return True
+        harvest_timeout = max(15, cfg_int(cfg, "COLAB_BASALT_PROFILE_HARVEST_TIMEOUT_SEC", 45))
+        cmd_body = build_profile_harvest_script(remote_path, flush_remote=not already_flushed)
         transport = colab_bootstrap_transport_from(cfg)
         if transport == "ssh":
             res = run_colab(
                 cfg,
                 acc_id,
                 ["ssh", "--force", "-s", session_name, "--", "bash", "-s"],
-                input_text=cmd_body + "\n",
-                timeout=25,
+                input_text=cmd_body,
+                timeout=harvest_timeout,
             )
         else:
+            exec_timeout = max(10, harvest_timeout - 5)
             res = run_colab(
                 cfg,
                 acc_id,
-                ["exec", "-s", session_name, "--timeout", "20"],
-                input_text="%%bash\n" + cmd_body + "\n",
-                timeout=25,
+                ["exec", "-s", session_name, "--timeout", str(exec_timeout)],
+                input_text="%%bash\n" + cmd_body,
+                timeout=harvest_timeout,
             )
         if res.returncode != 0:
             log(f"acc-{acc_id}: expert profile harvest skipped (rc={res.returncode})")
@@ -1665,7 +1800,7 @@ def remote_basalt_ada_bootstrap_script(cfg: dict[str, str]) -> str:
     if expert_profile_save:
         model_cfg["expert-profile-save"] = expert_profile_save
 
-    server_cfg: dict[str, Any] = {"host": "127.0.0.1", "port": 18080}
+    server_cfg: dict[str, Any] = {"host": "127.0.0.1", "port": COLAB_REMOTE_SERVER_PORT}
     if force_call_on_reopen:
         server_cfg["force-call-on-reopen"] = True
 
@@ -1845,7 +1980,7 @@ def start_ssh_tunnel(
         )
     cmd = [
         "ssh", "-N",
-        "-L", f"127.0.0.1:{local_port}:127.0.0.1:18080",
+        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{COLAB_REMOTE_SERVER_PORT}",
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=20",
         "-o", "StrictHostKeyChecking=no",
@@ -2538,6 +2673,7 @@ def cmd_switch_to_local(
     prev_acc = state.get("active_account")
     prev_sess = state.get("active_session")
     prev_pid = state.get("active_tunnel_pid")
+    prev_engine = state.get("active_colab_engine")
     if prev_backend == "colab" and prev_slot:
         sub2api_disable(cfg, slot_sub2api_id(cfg, prev_slot), dry_run=dry_run)
     elif prev_backend == "emergency":
@@ -2566,9 +2702,24 @@ def cmd_switch_to_local(
         log(f"Draining old Colab slot {prev_slot} for {drain}s")
         if not dry_run:
             time.sleep(drain)
+        flushed = flush_colab_expert_profile(
+            cfg,
+            slot_port(cfg, prev_slot),
+            dry_run=dry_run,
+            engine=prev_engine,
+            tunnel_pid=prev_pid,
+        )
+        if not dry_run:
             kill_pid(prev_pid)
         if prev_acc and prev_sess:
-            harvest_colab_expert_profile(cfg, prev_acc, prev_sess, dry_run=dry_run)
+            harvest_colab_expert_profile(
+                cfg,
+                prev_acc,
+                prev_sess,
+                dry_run=dry_run,
+                already_flushed=flushed,
+                engine=prev_engine,
+            )
             ok = stop_colab_and_verify(cfg, prev_acc, prev_sess, dry_run=dry_run)
             if not ok:
                 send_webhook(
@@ -2607,6 +2758,7 @@ def cmd_switch_to_colab(
     prev_acc = state.get("active_account")
     prev_sess = state.get("active_session")
     prev_pid = state.get("active_tunnel_pid")
+    prev_engine = state.get("active_colab_engine")
 
     new_slot = "b" if prev_slot == "a" else "a"
     new_port = slot_port(cfg, new_slot)
@@ -2851,10 +3003,26 @@ def cmd_switch_to_colab(
             time.sleep(drain)
 
     if prev_backend == "colab":
+        flushed = False
+        if prev_slot:
+            flushed = flush_colab_expert_profile(
+                cfg,
+                slot_port(cfg, prev_slot),
+                dry_run=dry_run,
+                engine=prev_engine,
+                tunnel_pid=prev_pid,
+            )
         if not dry_run:
             kill_pid(prev_pid)
         if prev_acc and prev_sess:
-            harvest_colab_expert_profile(cfg, prev_acc, prev_sess, dry_run=dry_run)
+            harvest_colab_expert_profile(
+                cfg,
+                prev_acc,
+                prev_sess,
+                dry_run=dry_run,
+                already_flushed=flushed,
+                engine=prev_engine,
+            )
             ok = stop_colab_and_verify(cfg, prev_acc, prev_sess, dry_run=dry_run)
             if not ok:
                 send_webhook(
@@ -2955,6 +3123,7 @@ def _maybe_emergency_api_fallback(
     prev_acc = state.get("active_account")
     prev_sess = state.get("active_session")
     prev_pid = state.get("active_tunnel_pid")
+    prev_engine = state.get("active_colab_engine")
     label = cfg.get("EMERGENCY_FALLBACK_LABEL", "").strip() or f"Sub2API #{fb_id}"
     primary_gpu = (cfg.get("COLAB_GPU", "L4").strip() or "L4").upper()
     retry_min = max(5.0, cfg_float(cfg, "EMERGENCY_FALLBACK_RETRY_MIN", 20.0))
@@ -2992,15 +3161,32 @@ def _maybe_emergency_api_fallback(
         save_state(state_path, state)
 
     if prev_backend == "colab":
-        if reason != "active_slot_unhealthy" and not dry_run:
+        flushed = False
+        if reason != "active_slot_unhealthy":
             drain = cfg_int(cfg, "DRAIN_SECONDS", 30)
             log(f"Draining old Colab slot {prev_slot} for {drain}s before emergency API handoff")
-            time.sleep(drain)
+            if not dry_run:
+                time.sleep(drain)
+            if prev_slot:
+                flushed = flush_colab_expert_profile(
+                    cfg,
+                    slot_port(cfg, prev_slot),
+                    dry_run=dry_run,
+                    engine=prev_engine,
+                    tunnel_pid=prev_pid,
+                )
         if not dry_run:
             kill_pid(prev_pid)
         if prev_acc and prev_sess:
             if reason != "active_slot_unhealthy":
-                harvest_colab_expert_profile(cfg, prev_acc, prev_sess, dry_run=dry_run)
+                harvest_colab_expert_profile(
+                    cfg,
+                    prev_acc,
+                    prev_sess,
+                    dry_run=dry_run,
+                    already_flushed=flushed,
+                    engine=prev_engine,
+                )
             ok = stop_colab_and_verify(cfg, prev_acc, prev_sess, dry_run=dry_run)
             if not ok:
                 send_webhook(
@@ -3459,7 +3645,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     lock_path = pool_dir_from(cfg) / "orchestrator.lock"
-    with file_lock(lock_path):
+    lock_wait = 0.0 if args.command == "reconcile" else (120.0 if args.command == "audit" else 30.0)
+    with file_lock(lock_path, wait_sec=lock_wait):
         state = load_state(s_path)
         if args.command == "audit":
             rc = cmd_audit(cfg, state, dry_run=args.dry_run)
