@@ -235,7 +235,7 @@ def _parse_request_framing(headers: Any) -> tuple[str, int | None, int, str]:
         if len(cl_vals) != 1:
             return "error", None, 400, "Multiple Content-Length headers not allowed"
         raw_cl = str(cl_vals[0]).strip()
-        if not _ASCII_DIGITS_RX.fullmatch(raw_cl):
+        if not _ASCII_DIGITS_RX.fullmatch(raw_cl) or len(raw_cl) > 20:
             return "error", None, 400, "Invalid Content-Length header"
         return "length", int(raw_cl), 200, ""
 
@@ -416,7 +416,8 @@ class PassthroughHandler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(raw)
+        if self.command != "HEAD":
+            self.wfile.write(raw)
         self.wfile.flush()
 
     def _check_auth(self) -> bool:
@@ -442,7 +443,7 @@ class PassthroughHandler(BaseHTTPRequestHandler):
             self._send_json(503, {"status": "unavailable", "backend": meta.get("backend"), "slot": meta.get("slot")})
             self.close_connection = True
             return
-        conn = http.client.HTTPConnection(rt.upstream_host, port, timeout=5)
+        conn = http.client.HTTPConnection(rt.upstream_host, port, timeout=min(5.0, rt.upstream_timeout))
         headers_sent = False
         try:
             hdrs = {"Host": _format_host_header(rt.upstream_host, port), "Connection": "close"}
@@ -453,16 +454,21 @@ class PassthroughHandler(BaseHTTPRequestHandler):
             conn.request("GET", "/health", headers=hdrs)
             resp = conn.getresponse()
             body = resp.read(65536)
+            headers_sent = True
             self.send_response(resp.status)
             self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.end_headers()
-            headers_sent = True
             self.wfile.write(body)
             self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
-            pass
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout) as exc:
+            if not headers_sent:
+                log(f"health probe failed on {rt.upstream_host}:{port}: {exc}")
+                try:
+                    self._send_json(502, {"status": "error", "backend": meta.get("backend"), "slot": meta.get("slot")})
+                except OSError:
+                    pass
         except Exception as exc:
             log(f"health probe failed on {rt.upstream_host}:{port}: {exc}")
             if not headers_sent:
@@ -547,6 +553,8 @@ class PassthroughHandler(BaseHTTPRequestHandler):
             fwd_headers.append((k, v))
         if body is not None:
             fwd_headers.append(("Content-Length", str(len(body))))
+        elif method == "POST":
+            fwd_headers.append(("Content-Length", "0"))
         fwd_headers.append(("Host", _format_host_header(rt.upstream_host, port)))
         fwd_headers.append(("Connection", "close"))
 
@@ -586,6 +594,7 @@ class PassthroughHandler(BaseHTTPRequestHandler):
                 bool(resp.chunked) or ("text/event-stream" in resp_ct.lower()) or (resp.length is None)
             )
 
+            headers_sent = True
             self.send_response(resp.status)
             for k, v in pass_headers:
                 if is_stream and k.lower() in ("cache-control", "x-accel-buffering"):
@@ -595,7 +604,6 @@ class PassthroughHandler(BaseHTTPRequestHandler):
             if no_body:
                 self.send_header("Connection", "close")
                 self.end_headers()
-                headers_sent = True
                 return
 
             if is_stream:
@@ -604,7 +612,6 @@ class PassthroughHandler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                headers_sent = True
                 while True:
                     chunk = resp.read1(4096)
                     if not chunk:
@@ -620,7 +627,6 @@ class PassthroughHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(resp.length))
                 self.send_header("Connection", "close")
                 self.end_headers()
-                headers_sent = True
                 while True:
                     chunk = resp.read1(65536)
                     if not chunk:
@@ -629,8 +635,13 @@ class PassthroughHandler(BaseHTTPRequestHandler):
                 if not resp.chunked and resp.length is not None and resp.length > 0:
                     raise EOFError("truncated upstream response")
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            if not headers_sent:
+                log(f"upstream forward error ({method} {urlsplit(self.path).path} -> :{port}): {exc}")
+                try:
+                    self._send_json(502, {"error": {"type": "api_error", "message": "Upstream backend unavailable"}})
+                except OSError:
+                    pass
         except Exception as exc:
             log(f"upstream forward error ({method} {urlsplit(self.path).path} -> :{port}): {exc}")
             if not headers_sent:

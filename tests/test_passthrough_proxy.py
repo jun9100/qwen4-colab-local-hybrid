@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import socket
+import struct
 import tempfile
 import threading
 import time
@@ -67,6 +68,7 @@ class _SlotHandler(http.server.BaseHTTPRequestHandler):
             "expect": self.headers.get("Expect"),
             "anthropic_version": self.headers.get("anthropic-version"),
             "anthropic_betas": self.headers.get_all("anthropic-beta") or [],
+            "content_length": self.headers.get("Content-Length"),
             "custom_conn": self.headers.get("X-Hop-Secret"),
             "body": text,
         })
@@ -373,6 +375,25 @@ class TestPassthroughProxyIntegration(unittest.TestCase):
         )
         self.assertTrue(r_plus.startswith(b"HTTP/1.1 400 "), r_plus[:80])
 
+        # 3b) Excessively long Content-Length digit string (>int_max_str_digits) -> clean 400
+        r_huge_cl = _raw_http_exchange(
+            self.proxy_port,
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: client-passthrough-token\r\n"
+            b"Content-Length: " + (b"9" * 5000) + b"\r\nConnection: close\r\n\r\n",
+        )
+        self.assertTrue(r_huge_cl.startswith(b"HTTP/1.1 400 "), r_huge_cl[:80])
+
+        # 3c) Empty POST without Content-Length emits Content-Length: 0 upstream
+        before_len = len(self.seen)
+        r_empty_post = _raw_http_exchange(
+            self.proxy_port,
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: client-passthrough-token\r\n"
+            b"Connection: close\r\n\r\n",
+        )
+        self.assertTrue(r_empty_post.startswith(b"HTTP/1.1 200 "), r_empty_post[:80])
+        self.assertEqual(len(self.seen), before_len + 1)
+        self.assertEqual(self.seen[-1]["content_length"], "0")
+
         # 4) Unsupported Transfer-Encoding -> 501
         r_te = _raw_http_exchange(
             self.proxy_port,
@@ -410,6 +431,16 @@ class TestPassthroughProxyIntegration(unittest.TestCase):
         self.assertEqual(code, 405)
         self.assertIn("Method not allowed", json.loads(raw_405)["error"]["message"])
 
+        # 6b) HEAD returns 405 headers with empty body (RFC 9110 §9.3.2)
+        r_head = _raw_http_exchange(
+            self.proxy_port,
+            b"HEAD /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: client-passthrough-token\r\nConnection: close\r\n\r\n",
+        )
+        head_hdrs, _, head_body = r_head.partition(b"\r\n\r\n")
+        self.assertTrue(head_hdrs.startswith(b"HTTP/1.1 405 "), head_hdrs[:80])
+        self.assertIn(b"Allow: GET, POST", head_hdrs)
+        self.assertEqual(head_body, b"")
+
         # 7) Bounded concurrency (max_concurrent=2): 3rd simultaneous request gets fast 503
         results: list[int] = []
         def hold_req():
@@ -436,6 +467,138 @@ class TestPassthroughProxyIntegration(unittest.TestCase):
         t2.join(timeout=5)
         self.assertEqual(c3, 503)
         self.assertEqual(sorted(results), [200, 200])
+
+    def test_upstream_reset_and_timeout_return_502_json(self):
+        # 1) Upstream TCP RST (standard ssh -L failure mode when remote Basalt is down)
+        rst_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        rst_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        rst_sock.bind(("127.0.0.1", 0))
+        rst_sock.listen(8)
+        rst_port = rst_sock.getsockname()[1]
+        stop_rst = threading.Event()
+
+        def accept_and_rst():
+            rst_sock.settimeout(0.2)
+            while not stop_rst.is_set():
+                try:
+                    client, _ = rst_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    client.settimeout(0.2)
+                    try:
+                        client.recv(1024)
+                    except OSError:
+                        pass
+                    client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                finally:
+                    client.close()
+
+        rst_th = threading.Thread(target=accept_and_rst, daemon=True)
+        rst_th.start()
+
+        # 2) Upstream silent hang (tests timeout -> 502 before headers_sent on both /health and /v1/messages)
+        hang_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        hang_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        hang_sock.bind(("127.0.0.1", 0))
+        hang_sock.listen(4)
+        hang_port = hang_sock.getsockname()[1]
+        held_conns: list[socket.socket] = []
+        stop_hang = threading.Event()
+
+        def accept_and_hang():
+            hang_sock.settimeout(0.2)
+            while not stop_hang.is_set():
+                try:
+                    client, _ = hang_sock.accept()
+                    held_conns.append(client)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        hang_th = threading.Thread(target=accept_and_hang, daemon=True)
+        hang_th.start()
+
+        timeout_srv = None
+        try:
+            self.cfg_path.write_text(
+                f"COLAB_API_KEY=upstream-secret-token\nSLOT_A_PORT={rst_port}\nSLOT_B_PORT={hang_port}\n",
+                encoding="utf-8",
+            )
+            # Both /health and /v1/messages must return HTTP 502 JSON on upstream RST
+            code_h, body_h = self._req("GET", "/health")
+            self.assertEqual(code_h, 502)
+            self.assertEqual(json.loads(body_h)["status"], "error")
+
+            code_m, body_m = self._req(
+                "POST",
+                "/v1/messages",
+                headers={"x-api-key": "client-passthrough-token", "Content-Type": "application/json"},
+                body=b'{"ping":1}',
+            )
+            self.assertEqual(code_m, 502)
+            self.assertEqual(json.loads(body_m)["error"]["type"], "api_error")
+
+            # Switch active slot to hanging upstream with short timeout proxy -> 502 JSON on both routes
+            self.state_path.write_text(
+                json.dumps({"active_backend": "colab", "active_account": "11", "active_slot": "b"}),
+                encoding="utf-8",
+            )
+            timeout_srv = proxy_mod.create_passthrough_server(
+                bind_host="127.0.0.1",
+                bind_port=0,
+                config_path=self.cfg_path,
+                state_path=self.state_path,
+                client_key_path=self.key_path,
+                upstream_timeout=0.2,
+                client_timeout=5.0,
+            )
+            timeout_th = threading.Thread(target=timeout_srv.serve_forever, daemon=True)
+            timeout_th.start()
+            t_port = timeout_srv.server_address[1]
+
+            conn_h = http.client.HTTPConnection("127.0.0.1", t_port, timeout=5)
+            try:
+                conn_h.request("GET", "/health")
+                resp_h = conn_h.getresponse()
+                raw_h = resp_h.read()
+                self.assertEqual(resp_h.status, 502)
+                self.assertEqual(json.loads(raw_h)["status"], "error")
+            finally:
+                conn_h.close()
+
+            conn_m = http.client.HTTPConnection("127.0.0.1", t_port, timeout=5)
+            try:
+                conn_m.request(
+                    "POST",
+                    "/v1/messages",
+                    body=b'{"ping":2}',
+                    headers={"x-api-key": "client-passthrough-token", "Content-Type": "application/json"},
+                )
+                resp_m = conn_m.getresponse()
+                raw_m = resp_m.read()
+                self.assertEqual(resp_m.status, 502)
+                self.assertEqual(json.loads(raw_m)["error"]["type"], "api_error")
+            finally:
+                conn_m.close()
+        finally:
+            stop_rst.set()
+            stop_hang.set()
+            if timeout_srv is not None:
+                timeout_srv.shutdown()
+                timeout_srv.server_close()
+            for c in held_conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            rst_sock.close()
+            hang_sock.close()
+            rst_th.join(timeout=2)
+            hang_th.join(timeout=2)
 
 
 if __name__ == "__main__":
