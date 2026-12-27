@@ -693,6 +693,34 @@ def probe_basalt_loaded(cfg: HandoffConfig) -> tuple[bool, str]:
 
 
 def handle_win_pre_start(cfg: HandoffConfig) -> int:
+    if vm_lock_name(cfg, cfg.win_vmid) == "backup":
+        try:
+            with handoff_lock(cfg, timeout_sec=30):
+                linux_busy = (
+                    vm_status(cfg.linux_vmid) != "stopped"
+                    or vm_pid_exists(cfg, cfg.linux_vmid)
+                    or vm_cleanup_flag_exists(cfg, cfg.linux_vmid)
+                    or any(v != cfg.win_vmid for _, v in pci_reservations_for_gpu(cfg))
+                )
+                if linux_busy:
+                    log(
+                        cfg,
+                        f"BLOCKED: VM {cfg.win_vmid} ({cfg.win_name}) has lock=backup while VM {cfg.linux_vmid} ({cfg.linux_name}) "
+                        f"or another VM holds {cfg.gpu_pci_base}; refusing temporary backup KVM start so VM {cfg.linux_vmid} is not stopped.",
+                        stderr=True,
+                    )
+                    return 1
+                log(
+                    cfg,
+                    f"VM {cfg.win_vmid} ({cfg.win_name}) has lock=backup and VM {cfg.linux_vmid} is stopped; "
+                    f"allowing temporary backup KVM start without GPU handoff.",
+                    stderr=True,
+                )
+                return 0
+        except Exception as exc:
+            log(cfg, f"ERROR in VM {cfg.win_vmid} pre-start (lock=backup): {exc}", stderr=True)
+            return 1
+
     set_win_wanted(cfg)
     try:
         with handoff_lock(cfg):
@@ -762,6 +790,12 @@ def handle_win_pre_start(cfg: HandoffConfig) -> int:
 
 def handle_win_post_start(cfg: HandoffConfig) -> int:
     clear_win_wanted(cfg)
+    if vm_lock_name(cfg, cfg.win_vmid) == "backup":
+        log(
+            cfg,
+            f"VM {cfg.win_vmid} ({cfg.win_name}) post-start during lock=backup; suppressing Windows-started webhook.",
+        )
+        return 0
     spawn_detached(cfg, "pve-gpu-notify-win", ["notify-win-started"])
     return 0
 

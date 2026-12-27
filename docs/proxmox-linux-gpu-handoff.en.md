@@ -78,7 +78,7 @@ sequenceDiagram
 3. **Reboot, host-shutdown, and backup-lock guards**:
    - In-guest Windows reboots keep QEMU alive (no `post-stop`); Proxmox UI reboots write `/run/qemu-server/<WIN_VMID>.reboot`, which `pve_gpu_handoff.py` detects and respects.
    - Host shutdown/reboot is detected via `systemctl is-system-running == stopping` and `pve-guests.service == deactivating`.
-   - Active `lock: backup / rollback / migrate` skips returning the GPU.
+   - Active `lock: backup / rollback / migrate` skips returning the GPU on `post-stop`. In addition, when `vzdump` starts a temporary paused KVM for a stopped Windows VM (`lock: backup`), `pre-start` refuses the start if the Linux VM is running (never interrupting inference), or allows it silently when Linux is stopped while `post-start` suppresses the false "Windows started" webhook.
 4. **Preemptible model-load polling**:
    - The file lock is released right after `qm start <LINUX_VMID>`. If someone boots Windows again while Basalt is still loading, the health poller sees `win_wanted`, exits quietly, and suppresses stale alerts.
 5. **No leaked lock FDs**:
