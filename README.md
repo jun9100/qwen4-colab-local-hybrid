@@ -57,7 +57,7 @@ flowchart LR
 - **Proxmox VE 单卡双机全自动交接**：在同一台 PVE 上把 RTX 5060 Ti 同时配置给 Windows 11 与无头 Linux VM，借助 [`scripts/proxmox/pve_gpu_handoff.py`](scripts/proxmox/pve_gpu_handoff.py) 钩子实现 **Windows 开机 `5.5s` 自动优雅停 Linux 让卡、Windows 关机 `52.5s` 自动交还并加载就绪、事件自动推 Webhook**（详见 [PVE 单卡双机自动交接指南](docs/proxmox-linux-gpu-handoff.md)）。
 - **夜间多轮生产实测**（Windows `6 GiB 内存 + 16 GiB 磁盘` 对话缓存）：平均耗时 `3.43s`，P50 `1.27s`，P50 TTFT **`0.08s`**。
 
-### 3. 十大高价值避坑总结（每一条都踩过真坑）
+### 3. 关键生产避坑总结（每一条都踩过真坑）
 
 1. **Colab L4 内存红线**：L4 虚拟机仅 `53 GiB` 内存且无 swap，**`conversation-cache-mib` 严禁超过 `16384`**（否则缓存满载后 OOM 强杀）；扩容应通过收紧上层客户端自动摘要阈值至 `128K`（保留 `256K` 硬上限）实现。
 2. **多并发缓存“死亡螺旋”**：高并发必须用 `conversation-cache-eviction: "lru"` + `min-tokens: 8192` + `slots: 16~24`，避免 `"value"` 淘汰模式下旧快照反复踢掉最新 100K+ 长对话。
@@ -69,6 +69,7 @@ flowchart LR
 8. **区分网关并发与显卡槽位**：GPU 端保持 `max-running=2`，网关（Sub2API）账号并发应设为 `≥ 突发 Bot 总数`（如 `30`），让超出请求进入 Basalt 内置 FIFO 队列平滑消化。
 9. **`Basalt /health` 陷阱**：模型加载期间 `/health` 也会返回 HTTP `200`（`loaded: false`），健康探活必须解析 JSON 检查 `loaded == true and not paused`。
 10. **版本选择建议**：Blackwell（RTX 5060 Ti 等）推荐直接用 **`Basalt v0.11.0`**（升级记得从旧版补齐 `cublas64_13.dll` / `cublasLt64_13.dll`）；Ada（Colab L4）当前主力建议稳在 **`Basalt-Ada v0.10.0-ada.2`**，等待 `v0.11.0-ada.3` 收编 L2 预取（`#205`）、INT8 Tensor Core prefill（`#206`）并确认紧显存问题（`#200`）后再升。
+11. **长上下文跨网隧道加速与零转换直通**：编排器默认给 Colab SSH 隧道开启 `-C` zlib 压缩（`COLAB_SSH_COMPRESSION="true"`），实测 220K 上下文（`800 KB` JSON）每轮上传从 **`1,987ms → 253ms`（提速 7.9×）**；配合可选零转换透传代理 [`orchestrator/qwen4_passthrough_proxy.py`](orchestrator/qwen4_passthrough_proxy.py) 让 Claude Code 等原生 Anthropic 客户端直连 Basalt `/v1/messages`（绕过 OpenAI 网关二次转译与缓冲），实测首字 TTFT 从 `2.3–4.2s` 降至 **`0.31s`**。
 
 ---
 
@@ -86,10 +87,12 @@ flowchart LR
 │   ├── proxmox-linux-gpu-handoff.md                 # PVE 单卡双机（无头 Linux ↔ Win11）自动交接指南（中文）
 │   └── proxmox-linux-gpu-handoff.en.md              # Proxmox VE auto GPU handoff guide (English)
 ├── orchestrator/
-│   ├── qwen4_orchestrator.py                        # 脱敏版纯标准库混合/纯 Colab/无头 Linux 编排器
-│   └── README.md                                    # 编排器与本地让卡模式部署与测试指南
+│   ├── qwen4_orchestrator.py                        # 脱敏版纯标准库混合/纯 Colab/无头 Linux 编排器（含 SSH -C 压缩）
+│   ├── qwen4_passthrough_proxy.py                   # 可选零转换原生 Anthropic/OpenAI 流式透传代理（自动跟随 slot-a/b）
+│   └── README.md                                    # 编排器、透传代理与本地让卡模式部署与测试指南
 ├── deploy/systemd/
 │   ├── basalt-qwen4.service.example                 # 无头 Linux GPU VM 的 Basalt systemd 服务模板
+│   ├── qwen4-passthrough-proxy.service.example      # 零转换流式透传代理 systemd 服务模板
 │   ├── qwen4-orchestrator-reconcile.service         # 1 分钟热巡检与切换单元（TimeoutStartSec=1800）
 │   ├── qwen4-orchestrator-reconcile.timer
 │   ├── qwen4-orchestrator-audit.service             # 每日 09:00 / 21:00 账号审计与僵尸清理
@@ -115,7 +118,8 @@ flowchart LR
 │       ├── game-mode.example.ps1                    # 桌面一键让卡（游戏模式）脚本
 │       └── disable-wddm-idle-throttle.ps1           # 关闭 Windows 熄屏 WDDM 降频脚本
 └── tests/
-    ├── test_orchestrator.py                         # 编排器单测（热度表校验、无头模式、启动脚本、Webhook 签名等）
+    ├── test_orchestrator.py                         # 编排器单测（热度表校验、SSH -C 压缩、无头模式、启动脚本、Webhook 签名等）
+    ├── test_passthrough_proxy.py                    # 零转换透传代理单测（路径白名单、鉴权、热切换槽位、真实 SSE 流式转发）
     ├── test_pve_gpu_handoff.py                      # PVE 单卡交接单测（防抢占、重启/锁保护、实机环回 Webhook）
     └── test_llm_ctl.py                              # llm_ctl 单测（游戏检测、周末免打扰与决策优先级）
 ```

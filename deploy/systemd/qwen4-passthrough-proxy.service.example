@@ -1,0 +1,19 @@
+[Unit]
+Description=Zero-translation native Anthropic/OpenAI passthrough proxy for active Colab Basalt-Ada slot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /srv/colab-pool/qwen4_passthrough_proxy.py
+# Default binds loopback only; change to your trusted LAN IP (e.g. 192.0.2.10) or 0.0.0.0 behind a LAN firewall
+Environment=QWEN4_PASSTHROUGH_BIND=127.0.0.1
+Environment=QWEN4_PASSTHROUGH_PORT=18087
+Environment=QWEN4_POOL_DIR=/srv/colab-pool
+NoNewPrivileges=true
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

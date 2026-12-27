@@ -344,6 +344,35 @@ class TestSchedulingAndSecurityHelpers(unittest.TestCase):
         finally:
             orch.run_colab = orig_run
 
+    def test_start_ssh_tunnel_enables_compression_by_default_and_respects_toggle(self):
+        captured: list[list[str]] = []
+
+        class FakeProc:
+            pid = 424242
+
+            def poll(self):
+                return None
+
+        orig_popen = orch.subprocess.Popen
+        try:
+            def fake_popen(cmd, **kwargs):
+                captured.append(list(cmd))
+                return FakeProc()
+
+            orch.subprocess.Popen = fake_popen
+            with tempfile.TemporaryDirectory() as td:
+                base_cfg = {"POOL_DIR": td, "COLAB_AUTH_MODE": "colab-ext", "COLAB_BIN": "/usr/bin/colab"}
+                orch.start_ssh_tunnel(base_cfg, "01", "qwen4-slot-a", 18001)
+                self.assertIn("-C", captured[-1])
+                self.assertIn("127.0.0.1:18001:127.0.0.1:18080", captured[-1])
+
+                off_cfg = {**base_cfg, "COLAB_SSH_COMPRESSION": "false"}
+                orch.start_ssh_tunnel(off_cfg, "01", "qwen4-slot-a", 18001)
+                self.assertNotIn("-C", captured[-1])
+        finally:
+            orch.subprocess.Popen = orig_popen
+            orch._LOCAL_TUNNEL_PROCS.pop(424242, None)
+
     def test_file_lock_supports_non_blocking_and_bounded_wait(self):
         with tempfile.TemporaryDirectory() as td:
             lock_path = Path(td) / "orchestrator.lock"
