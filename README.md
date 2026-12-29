@@ -17,7 +17,7 @@ flowchart LR
     G -. "方案 A / C" .-> O["编排器 (低配 Linux / NAS)<br/>错峰换班 + 隧道自愈 + 僵尸清理"]
     O -. "热接力双槽 (SSH 隧道)" .-> SA["Colab L4 slot-a (:18001)<br/>Basalt-Ada NVFP4 262K"]
     O -. "热接力双槽 (SSH 隧道)" .-> SB["Colab L4 slot-b (:18002)<br/>Basalt-Ada NVFP4 262K"]
-    G -. "方案 B / C" .-> L["本地独显节点 (可选)<br/>Basalt v0.11.0 NVFP4 262K"]
+    G -. "方案 B / C" .-> L["本地独显节点 (可选)<br/>Basalt v0.12.0 NVFP4 262K"]
     L -. "仅桌面/游戏共用机" .-> D["显卡让渡守护 llm-ctl<br/>(游戏检测 / 一键让卡)"]
     G -. "可选兜底" .-> F["第 5 层按量应急 API<br/>(平时禁用, 断卡自动接管)"]
 ```
@@ -28,8 +28,8 @@ flowchart LR
 
 | 方案 | 适用人群 | 推荐引擎 | 必读文档与模板 |
 | :--- | :--- | :--- | :--- |
-| **方案 A：纯 Colab L4 多账号池** | 无本地独显 / 外出长期关机 / 不想开高功耗台式机 | [`Basalt-Ada`](https://github.com/KurrynDev13/Basalt-Ada) (`NVFP4` + `dflash2` + `kv=nvfp4`) | [完整部署指南](docs/deployment-and-tuning-guide.md)（第二、三、六章） · [L4 配置模板](configs/basalt-colab-l4-24gb.example.json) · [Colab 启动脚本](scripts/colab/bootstrap-basalt-ada.example.sh) |
-| **方案 B：纯本地独显（16GB / 24GB+）** | 已有 RTX 5060 Ti 16GB / 4090 / 5090 等独显 | [`Basalt v0.11.0`](https://github.com/jesdga95/basalt)（Blackwell）或 `Basalt-Ada`（Ada） | [Basalt 专项调优速查](docs/basalt-tuning-cheatsheet.md) · [Linux 无头配置](configs/basalt-rtx5060ti-16gb-linux.example.json) · [Windows 配置](configs/basalt-rtx5060ti-16gb.example.json) |
+| **方案 A：纯 Colab L4 多账号池** | 无本地独显 / 外出长期关机 / 不想开高功耗台式机 | [`Basalt-Ada v0.12.0-ada.1`](https://github.com/KurrynDev13/Basalt-Ada) (`NVFP4` + `dflash2` + `kv=nvfp4`) | [完整部署指南](docs/deployment-and-tuning-guide.md)（第二、三、六章） · [L4 配置模板](configs/basalt-colab-l4-24gb.example.json) · [Colab 启动脚本](scripts/colab/bootstrap-basalt-ada.example.sh) |
+| **方案 B：纯本地独显（16GB / 24GB+）** | 已有 RTX 5060 Ti 16GB / 4090 / 5090 等独显 | [`Basalt v0.12.0`](https://github.com/jesdga95/basalt)（Blackwell）或 `Basalt-Ada v0.12.0-ada.1`（Ada） | [Basalt 专项调优速查](docs/basalt-tuning-cheatsheet.md) · [Linux 无头配置](configs/basalt-rtx5060ti-16gb-linux.example.json) · [Windows 配置](configs/basalt-rtx5060ti-16gb.example.json) |
 | **方案 C：混合调度（Colab + 本地独显）** | 白天桌面/玩游戏，空闲/夜间用本地独显降成本、提速度 | 双端统一 `Basalt` + 编排器 + PVE 自动切卡钩子或 `llm-ctl` | [完整部署指南](docs/deployment-and-tuning-guide.md) · [PVE 单卡双机自动交接指南](docs/proxmox-linux-gpu-handoff.md) · [编排器配置模板](configs/orchestrator.env.example) |
 
 ---
@@ -68,7 +68,7 @@ flowchart LR
 7. **Colab 12 小时强杀与晚高峰 `503` 错峰破局**：6 个独立海外出口 IP（跨 GCP / Oracle 两家云商 ASN、覆盖 US/TW/HK/JP/SG）并行对照实测 **6/6 均报 `503`**，证实非同 IP 或地区限流，而是集群级午后/晚高峰缺卡；最佳实践是**在 `12:00` 午休闲时提前热接力锁卡**（罩住至 `23:05`），配合 `MIN_CU_THRESHOLD=32`（大于单班 `11.2h × 2.73 = 30.6 CU` 耗量）+ 2 次 `503` 熔断 + 可选第 5 层应急 API 兜底。
 8. **区分网关并发与显卡槽位**：GPU 端保持 `max-running=2`，网关（Sub2API）账号并发应设为 `≥ 突发 Bot 总数`（如 `30`），让超出请求进入 Basalt 内置 FIFO 队列平滑消化。
 9. **`Basalt /health` 陷阱**：模型加载期间 `/health` 也会返回 HTTP `200`（`loaded: false`），健康探活必须解析 JSON 检查 `loaded == true and not paused`。
-10. **版本选择建议**：Blackwell（RTX 5060 Ti 等）推荐直接用 **`Basalt v0.11.0`**（升级记得从旧版补齐 `cublas64_13.dll` / `cublasLt64_13.dll`）；Ada（Colab L4）当前主力建议稳在 **`Basalt-Ada v0.10.0-ada.2`**，等待 `v0.11.0-ada.3` 收编 L2 预取（`#205`）、INT8 Tensor Core prefill（`#206`）并确认紧显存问题（`#200`）后再升。
+10. **版本选择建议**：Blackwell（RTX 5060 Ti 等）推荐直接升级至 **`Basalt v0.12.0`**（单卡 Qwen4 解码提速约 `+7%`、共享 system prompt 槽位防踢槽、紧显存仍保留 DFlash 2 草稿图；Windows 升级记得从旧版补齐 `cublas64_13.dll` / `cublasLt64_13.dll`）；Ada（Colab L4）推荐直接升级至 **`Basalt-Ada v0.12.0-ada.1`**（已同步上游 `0.12.0` 并收编全部 `sm_89` 专属优化与修复，包括 `#203` 无查表 E2M1、`#205` L2 预读、`#206` INT8 Tensor Core Prefill 与 `cp.async` 专家块，配置 v2 无需改包）。
 11. **长上下文跨网隧道加速与零转换直通**：编排器默认给 Colab SSH 隧道开启 `-C` zlib 压缩（`COLAB_SSH_COMPRESSION="true"`），实测 220K 上下文（`800 KB` JSON）每轮上传从 **`1,987ms → 253ms`（提速 7.9×）**；配合可选零转换透传代理 [`orchestrator/qwen4_passthrough_proxy.py`](orchestrator/qwen4_passthrough_proxy.py) 让 Claude Code 等原生 Anthropic 客户端直连 Basalt `/v1/messages`（绕过 OpenAI 网关二次转译与缓冲），实测首字 TTFT 从 `2.3–4.2s` 降至 **`0.31s`**。
 
 ---
@@ -82,7 +82,7 @@ flowchart LR
 ├── docs/
 │   ├── deployment-and-tuning-guide.md               # 完整生产部署、排班、容灾与排错手册（中文）
 │   ├── deployment-and-tuning-guide.en.md            # Full deployment & tuning handbook (English)
-│   ├── basalt-tuning-cheatsheet.md                  # Basalt v0.11.0 & Basalt-Ada 专项调优速查（中文）
+│   ├── basalt-tuning-cheatsheet.md                  # Basalt v0.12.0 & Basalt-Ada 专项调优速查（中文）
 │   ├── basalt-tuning-cheatsheet.en.md               # Basalt tuning cheatsheet (English)
 │   ├── proxmox-linux-gpu-handoff.md                 # PVE 单卡双机（无头 Linux ↔ Win11）自动交接指南（中文）
 │   └── proxmox-linux-gpu-handoff.en.md              # Proxmox VE auto GPU handoff guide (English)
@@ -98,8 +98,8 @@ flowchart LR
 │   ├── qwen4-orchestrator-audit.service             # 每日 09:00 / 21:00 账号审计与僵尸清理
 │   └── qwen4-orchestrator-audit.timer
 ├── configs/
-│   ├── basalt-rtx5060ti-16gb-linux.example.json     # RTX 5060 Ti 16GB 无头 Linux (Basalt v0.11.0) 模板
-│   ├── basalt-rtx5060ti-16gb.example.json           # RTX 5060 Ti 16GB Windows (Basalt v0.11.0) 模板
+│   ├── basalt-rtx5060ti-16gb-linux.example.json     # RTX 5060 Ti 16GB 无头 Linux (Basalt v0.12.0) 模板
+│   ├── basalt-rtx5060ti-16gb.example.json           # RTX 5060 Ti 16GB Windows (Basalt v0.12.0) 模板
 │   ├── basalt-colab-l4-24gb.example.json            # Colab L4 24GB (Basalt-Ada) 配置模板
 │   ├── orchestrator.env.example                     # 纯 Colab / 混合调度编排器环境变量模板
 │   └── sing-box-urltest.example.json                # 低延迟防抖代理分组模板（可选）
@@ -114,7 +114,7 @@ flowchart LR
 │   └── windows/
 │       ├── llm_ctl.py                               # Windows 桌面/游戏共存显卡让渡守护进程
 │       ├── llm-ctl.example.json                     # llm_ctl 配置模板
-│       ├── start-basalt.example.ps1                 # Windows Basalt v0.11.0 启动脚本模板
+│       ├── start-basalt.example.ps1                 # Windows Basalt v0.12.0 启动脚本模板
 │       ├── game-mode.example.ps1                    # 桌面一键让卡（游戏模式）脚本
 │       └── disable-wddm-idle-throttle.ps1           # 关闭 Windows 熄屏 WDDM 降频脚本
 └── tests/

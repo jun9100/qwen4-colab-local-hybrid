@@ -10,7 +10,7 @@
 
 ## 1. 参数逐项对照表
 
-| 参数 | RTX 5060 Ti 16GB (`Basalt v0.11.0`) | Colab L4 24GB (`Basalt-Ada v0.10.0-ada.2`) | 原因与实测依据 |
+| 参数 | RTX 5060 Ti 16GB (`Basalt v0.12.0`) | Colab L4 24GB (`Basalt-Ada v0.12.0-ada.1`) | 原因与实测依据 |
 | --- | --- | --- | --- |
 | `kv` | `"nvfp4"` | `"nvfp4"` | 仅 `7.0 KB/tok`（vs INT8 `11.8 KB/tok`），16GB 与 24GB 均可开足 `262K × 2` 槽位 |
 | `max-context` | `262144` | `262144` | 生产多轮 Agent 常破 `131K`，切勿为省显存砍到 `131072` |
@@ -31,15 +31,15 @@
 
 ---
 
-## 2. RTX 5060 Ti 16GB（Windows）升级 `Basalt v0.11.0` 实测与避坑
+## 2. RTX 5060 Ti 16GB 升级 `Basalt v0.12.0` 亮点与实测避坑
 
-### 为什么推荐从 `v0.10.0` 升级到 `v0.11.0`
-- **官方社区同卡对比（PR `#4517`）**：RTX 5060 Ti 16GB 跑 Qwen4 NVFP4 解码吞吐从 `351.4 → 371.4 tok/s`（**`+5.7%`**）。
-- **直击 16GB + Windows 痛点**：
-  - `ple-io: direct` 异步读盘与 Layer 0 重叠（`e32af24e`）；
-  - WDDM 单路 DFlash 2 CUDA Graph 复用 + 短 Prompt Warmup（`6823144d`、`fa19e174`）；
-  - Windows 空闲物理内存与系统 Commit 分离判定，降低 32–36 GB 主机误触发内存守卫概率（`7cb30546`）；
-  - `kv=nvfp4` 直接 Tensor Core 解码（`b40cbbdb`）。
+### 为什么推荐升级至 `Basalt v0.12.0`（相对 `v0.10.0` / `v0.11.0`）
+- **单卡 Qwen4 解码再提速 ~7%**：融合 DFlash 2 drafter 与 verify kernel（`#4057`、`#4066`），且在紧显存（剩余低于 450 MiB）时仍保留单会话 DFlash 2 草稿图（`#5094`，对 16 GB 卡尤为友好）。
+- **多 Agent 共享前缀防踢槽 + 并发读 Prompt 不再阻塞生成**：共享系统提示词只预填充一次（`#4107`）、回访长对话优先回原槽位（`#4713`、`#4881`），长 Prompt 预填充对并发生成的停顿由 ~215 ms 降至 ~27 ms（`#3936`）。
+- **弹性加权专家缓存与稳定性修复**：空闲显存暂存热点专家副本（`#4112`、`#4801`）、修复长上下文最新 KV cell 误丢（`#5202`）以及 `--vision dynamic` 大图自动缩图不再拒收（`#5143`）。
+- **历史 `v0.11.0` 基础优化已全部包含**：`ple-io: direct` 异步读盘重叠、WDDM 单路 DFlash 2 CUDA Graph 复用、Windows 物理内存/Commit 分离守卫与 `kv=nvfp4` 直接 Tensor Core 解码。
+- **升级兼容性**：`.basalt` 模型包与 `version: 2` 配置完全兼容无需重转（仅注意旧 `--control-vector*` 已被统一的 `--adapter` 替代，且默认构建不再含 `Qwen3.6`）。
+- **无头 Ubuntu 24.04 VM 升级 `v0.12.0` 实测**：在 PVE RTX 5060 Ti 16GB（驱动 `595.112.07`、`41.5 GiB` 模型加载 `23.8s`，`cuda0=13.4 GiB`、`ram=17.4 GiB`、`n-gram=10.7 GiB`）上验证 Anthropic `/v1/messages`（`320.2 t/s`，`acc=95%`，`hit=94.8%`）与 OpenAI `/v1/chat/completions`（`160 tok` 引擎 `405.0 t/s`，`acc=88%`，`dl=6.4`，`hit=94.3%`，`pcie=0.0%`）均零报错通过。
 
 ### 生产实测数据（同台 PVE 宿主机：Windows 11 VM vs 无头 Ubuntu 24.04 VM + RTX 5060 Ti 16GB + `v0.11.0`）
 - 模型：`Qwen4-35B-A3B-Abliterated-NVFP4.basalt`（`kv=nvfp4`，`262K`，`max-running=2`，`pool-workers=5`，`T=0.2`）
@@ -55,27 +55,19 @@
 
 ---
 
-## 3. Colab L4 24GB（Linux）调优与版本升级观望建议
+## 3. Colab L4 24GB（Linux）升级 `Basalt-Ada v0.12.0-ada.1` 与跨班接力
 
-### 为什么当前主力留在 `Basalt-Ada v0.10.0-ada.2`
-虽然 `KurrynDev13/Basalt-Ada` 已发布基于上游 `v0.11.0` 的 `v0.11.0-ada.2`，但目前建议主力生产先暂留 `v0.10.0-ada.2`，原因如下：
-1. **稳定性观望**：`Basalt-Ada` Issue `#200`（2026-12-26）报告了 `v0.11.0-ada.2` 在紧显存下跑 `qwen4exp` prefill 借槽时偶发静默 worker 退出；
-2. **更大的 `sm_89` 专属提速 PR 正在合入队列中**：
-   - `#203`：无查表 `__byte_perm` E2M1→FP16 转换（decode `+2~4%`，位一致）；
-   - `#205`：等待 CPU 专家计算时预读下一层进 GPU L2 缓存（L4 拥有 **48 MB 大 L2**，收益极高）；
-   - `#206`：`sm_89` NVFP4 MoE prefill 改用 per-row INT8 `m16n8k32` Tensor Core；
-   - `#195`（源自 `Basalt-4090`）：顺序读盘提速模型冷加载约 2× + 有界 host wait 防异常挂死。
-
-建议等上述 PR 收编进 `v0.11.0-ada.3` 且 `#200` 明确结论后再一次性升级。
+### 为什么推荐从 `v0.10.0-ada.2` 升级至 `Basalt-Ada v0.12.0-ada.1`
+[`KurrynDev13/Basalt-Ada v0.12.0-ada.1`](https://github.com/KurrynDev13/Basalt-Ada/releases/tag/v0.12.0-ada.1) 已同步上游 `Basalt 0.12.0` 全部改进，并完整收编了此前观望的全部 `sm_89`（Ada Lovelace）专属优化与稳定性修复：
+1. **同步上游 `0.12.0` 核心红利**：多 Agent 共享系统提示词槽位亲和防踢槽（`#4713`）、紧显存保留 DFlash 2 草稿图（`#5094`）、弹性加权专家缓存、`--vision dynamic` 大图自动缩放与长上下文 KV 保护（`#5202`）；
+2. **完整收编 `sm_89` 专属内核优化**：
+   - 无查表 `__byte_perm` E2M1→FP16 转换（`#203`）；
+   - 等待 CPU 专家计算时预读下一层进 L4 的 **48 MB 大 L2**（`#205`）；
+   - `sm_89` NVFP4 MoE prefill 改用 per-row INT8 `m16n8k32` / FP8 Tensor Core（`#206`、`#237`、`#240`）；
+   - `cp.async` 专家块加载、寄存器内 7/8-row hyper-connection 读取与 Ada DFlash 2 tap 显式写入修复（`#259`、`#263`、`#265`、`67178c021`）。
+3. **零迁移成本**：只需更新环境变量 `COLAB_BASALT_ADA_URL` 至 `v0.12.0-ada.1` 发行包即可，无需重新转换 `.basalt` 模型或修改现有 `version: 2` 配置（注意 `v0.12.0-ada.1` 起不再接受给取值型引擎参数传布尔值，且旧 `--control-vector*` 已替换为 `--adapter`）。
 
 ### L4 跨班专家热度接力机制
 Colab L4 24GB 实测显存常驻 **`9,683 / 10,240`** 个专家（`94.5%`），其余 `~557` 个在 RAM 中靠自适应换入补热。
 - 在 `basalt-colab.json` 中配置 `"expert-profile-save": "/content/qwen4-l4.prof"`（每 10 分钟在请求间隙原子写入 `81,940` 字节二进制文件）。
-- 编排器在每次 11 小时热切换后、销毁旧会话前，用 25 秒限时 best-effort 将 `/content/qwen4-l4.prof` 经 `gzip | base64` 拉回本地并按 `expert_cache.cpp` 二进制头（`uint32[5]` + `n_ranked × uint16[2]`）校验落盘；下一班启动时再通过 bootstrap 脚本嵌入预埋，让新 L4 第一条请求即获得满血专家命中率。
-
----
-
-## 4. 上游 `main` 分支值得关注的特性（预计 `Basalt v0.12.0`）
-
-- **PR `#4713`（多 Agent 共享系统提示词槽位亲和）**：解决无 `session_id` 多 Agent 并发下短对话踢掉长对话槽位引发的连锁冷重算。官方实测 3 个 110K–138K 长 Agent + 1 个短协调器并发：全量重读 `3 → 0`，最长请求 `45.9s → 12.6s`，总吞吐翻倍（`212 → 440 tok/s`）。
-- **`sm_120` 进一步 decode 融合（`714ed48f`、`3ba8be06`、`e1f31a8a`）** 与 **SSE burst 合并发送（`8dc45db3`）**，对走隧道/反代的长流式输出尤其友好。
+- 编排器在每次 11 小时热切换后、销毁旧会话前，先发 `POST /pause {"unload": true}` 触发落盘，再用 45 秒限时 best-effort 将 `/content/qwen4-l4.prof` 经 `gzip | base64` 拉回本地并按 `expert_cache.cpp` 二进制头（`uint32[5]` + `n_ranked × uint16[2]`）校验落盘；下一班启动时再通过 bootstrap 脚本嵌入预埋，让新 L4 第一条请求即获得满血专家命中率。
