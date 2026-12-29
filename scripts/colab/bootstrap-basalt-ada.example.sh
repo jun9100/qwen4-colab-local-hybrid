@@ -4,7 +4,7 @@
 #   COLAB_API_KEY="your-random-key" bash bootstrap-basalt-ada.example.sh
 set -euo pipefail
 
-BASALT_ADA_URL="${BASALT_ADA_URL:-https://github.com/KurrynDev13/Basalt-Ada/releases/download/v0.10.0-ada.2/basalt-v0.10.0-ada.2-linux-x64.tar.gz}"
+BASALT_ADA_URL="${BASALT_ADA_URL:-https://github.com/KurrynDev13/Basalt-Ada/releases/download/v0.12.0-ada.1/basalt-v0.12.0-ada.1-linux-x64.tar.gz}"
 PACK_REPO="${PACK_REPO:-jesdga/Qwen4-35B-A3B-Basalt}"
 PACK_FILE="${PACK_FILE:-Qwen4-35B-A3B-NVFP4.basalt}"
 MODEL_ALIAS="${MODEL_ALIAS:-qwen4}"

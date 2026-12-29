@@ -10,7 +10,7 @@ Side-by-side verified parameters and upgrade guidance for **Qwen4-35B-A3B NVFP4*
 
 ## 1. Side-by-Side Configuration Matrix
 
-| Flag | RTX 5060 Ti 16 GB (`Basalt v0.11.0`) | Colab L4 24 GB (`Basalt-Ada v0.10.0-ada.2`) | Why |
+| Flag | RTX 5060 Ti 16 GB (`Basalt v0.12.0`) | Colab L4 24 GB (`Basalt-Ada v0.12.0-ada.1`) | Why |
 | :--- | :--- | :--- | :--- |
 | `kv` | `"nvfp4"` | `"nvfp4"` | `7.0 KB/tok` (vs `11.8 KB/tok` INT8); fits `262K × 2` on both 16 GB and 24 GB cards |
 | `max-context` | `262144` | `262144` | Multi-agent histories routinely pass `131K` |
@@ -31,15 +31,15 @@ Side-by-side verified parameters and upgrade guidance for **Qwen4-35B-A3B NVFP4*
 
 ---
 
-## 2. RTX 5060 Ti 16 GB (Windows): `Basalt v0.11.0` Results & Gotchas
+## 2. RTX 5060 Ti 16 GB: `Basalt v0.12.0` Highlights & Gotchas
 
-### Measured Improvements (`v0.10.0 → v0.11.0`)
-- Community same-card benchmark (`jesdga95/basalt#4517`): Qwen4 NVFP4 decode improved **`351.4 → 371.4 tok/s` (`+5.7%`)**.
-- Key `v0.11.0` commits that directly help 16 GB Windows setups:
-  - `e32af24e`: async `ple-io: direct` reads overlapped with Layer 0
-  - `6823144d` + `fa19e174`: WDDM solo DFlash 2 CUDA Graph reuse + prefill warmup
-  - `7cb30546`: separates Windows free physical RAM from commit charge in the memory guard
-  - `b40cbbdb`: direct Tensor-Core NVFP4 `verify_attn` decode
+### Why Upgrade to `Basalt v0.12.0` (over `v0.10.0` / `v0.11.0`)
+- **~`+7%` faster single-card Qwen4 decode**: Fused DFlash 2 drafter + verify kernels (`#4057`, `#4066`) and tighter-VRAM DFlash 2 graph retention below 450 MiB free VRAM (`#5094`, directly helping 16 GB cards).
+- **Shared-prefix slot affinity & non-blocking prompt reads**: Requests sharing a system prompt prefill once (`#4107`), returning long chats reclaim their slot (`#4713`, `#4881`), and concurrent prompt reads pause active decode for ~27 ms instead of ~215 ms (`#3936`).
+- **Weighted elastic expert cache & stability fixes**: Spare VRAM caches hot expert copies (`#4112`, `#4801`), fixes long-context newest-KV-cell drops (`#5202`), and shrinks oversized images under `--vision dynamic` instead of rejecting (`#5143`).
+- **Includes all `v0.11.0` foundations**: Async `ple-io: direct` Layer 0 overlap, WDDM solo DFlash 2 CUDA Graph reuse, Windows free physical RAM vs commit guard, and direct Tensor-Core `kv=nvfp4` decode.
+- **Upgrade compatibility**: Existing `.basalt` packs and `version: 2` configs work with zero reconversion (only note legacy `--control-vector*` flags moved to `--adapter` and `Qwen3.6` left default release builds).
+- **Live headless Ubuntu 24.04 VM `v0.12.0` verification**: On PVE RTX 5060 Ti 16 GB (driver `595.112.07`, `41.5 GiB` loaded in `23.8s`, `cuda0=13.4 GiB`, `ram=17.4 GiB`, `n-gram=10.7 GiB`), Anthropic `/v1/messages` ran at `320.2 t/s` (`acc=95%`, `hit=94.8%`) and OpenAI `/v1/chat/completions` (`160 tok`) ran at `405.0 t/s` engine decode (`acc=88%`, `dl=6.4`, `hit=94.3%`, `pcie=0.0%`).
 
 ### Our Live VM Measurement (Same PVE Host: Win11 VM vs Headless Ubuntu 24.04 VM + RTX 5060 Ti 16 GB + `v0.11.0`)
 - **Windows 11 VM**: Warm load `22.7s` for `29.3 GiB` (`6,437 / 10,240` experts in 16 GB VRAM, `16.5 GiB` in RAM, `856 MiB` VRAM free); Python LRU **`253.2 tok/s`** (TTFT `0.28s`, DFlash 2 `75%`, `dl=4.89`, VRAM hit `94.1%`); structured JSON **`200.9 tok/s`** (TTFT `0.42s`, VRAM hit `97.0%`).
@@ -54,21 +54,13 @@ Side-by-side verified parameters and upgrade guidance for **Qwen4-35B-A3B NVFP4*
 
 ---
 
-## 3. Colab L4 24 GB: Why Stay on `v0.10.0-ada.2` for Now
+## 3. Colab L4 24 GB: Upgrading to `Basalt-Ada v0.12.0-ada.1`
 
-Although `KurrynDev13/Basalt-Ada v0.11.0-ada.2` is published, holding production L4 on `v0.10.0-ada.2` temporarily is pragmatic because:
-1. Open Issue `#200` (2026-12-26) reports silent worker drops on `qwen4exp` under tight VRAM during prefill slot lending in `v0.11.0-ada.2`.
-2. Major `sm_89` speedups are queued right behind it:
-   - `#203`: table-free `__byte_perm` E2M1→FP16 decode (`+2–4%` bit-exact decode on Ada)
-   - `#205`: L2 prefetch of the next layer while waiting on CPU experts (huge win for L4's **48 MB L2**)
-   - `#206`: per-row INT8 `m16n8k32` Tensor-Core NVFP4 MoE prefill below `sm_100`
-   - `#195` (from `Basalt-4090`): file-order loader (~2× faster cold load) + bounded host waits
-
-Once those land in `v0.11.0-ada.3` and `#200` is resolved, upgrading becomes a one-line URL change (`COLAB_BASALT_ADA_URL`).
-
----
-
-## 4. Upstream `main` Features to Watch (Expected `Basalt v0.12.0`)
-
-- **PR `#4713` (multi-agent slot affinity without `session_id`)**: Stops short requests sharing a system prompt from evicting 100K+ agent slots (upstream benchmark: full rereads `3 → 0`, max latency `45.9s → 12.6s`, aggregate throughput `212 → 440 tok/s`).
-- Additional `sm_120` decode fusions (`714ed48f`, `3ba8be06`, `e1f31a8a`) and SSE burst coalescing (`8dc45db3`).
+[`KurrynDev13/Basalt-Ada v0.12.0-ada.1`](https://github.com/KurrynDev13/Basalt-Ada/releases/tag/v0.12.0-ada.1) rebases onto upstream `Basalt 0.12.0` and incorporates all previously awaited `sm_89` (Ada Lovelace) Qwen4 optimizations and stability fixes:
+1. **Upstream `0.12.0` wins**: Multi-agent shared-system-prompt slot affinity (`#4713`), tighter-VRAM DFlash 2 graph retention (`#5094`), elastic weighted expert caching, `--vision dynamic` image downscaling, and long-context KV protection (`#5202`).
+2. **Full `sm_89` Ada kernel stack**:
+   - `#203`: table-free `__byte_perm` E2M1→FP16 decode
+   - `#205`: L2 prefetch of the next layer while waiting on CPU experts (leverages L4's **48 MB L2**)
+   - `#206`, `#237`, `#240`: per-row INT8 `m16n8k32` and FP8 Tensor-Core NVFP4 MoE prefill below `sm_100`
+   - `#259`, `#263`, `#265`, `67178c021`: `cp.async` expert tiles, in-register 7/8-row hyper-connection reads, and explicit Ada DFlash 2 tap writes.
+3. **One-line upgrade**: Point `COLAB_BASALT_ADA_URL` to the `v0.12.0-ada.1` `linux-x64.tar.gz` asset — existing `.basalt` packs and `version: 2` configs stay compatible (note value-taking engine flags no longer accept booleans, and legacy `--control-vector*` flags moved to `--adapter`).

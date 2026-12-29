@@ -18,7 +18,7 @@ flowchart LR
     G -. "Plan A / C" .-> O["Orchestrator (Low-power Linux/NAS)<br/>Off-peak rotation + Tunnel self-heal"]
     O -. "Dual-slot hot handoff (SSH)" .-> SA["Colab L4 slot-a (:18001)<br/>Basalt-Ada NVFP4 262K"]
     O -. "Dual-slot hot handoff (SSH)" .-> SB["Colab L4 slot-b (:18002)<br/>Basalt-Ada NVFP4 262K"]
-    G -. "Plan B / C" .-> L["Local GPU Node (Optional)<br/>Basalt v0.11.0 NVFP4 262K"]
+    G -. "Plan B / C" .-> L["Local GPU Node (Optional)<br/>Basalt v0.12.0 NVFP4 262K"]
     L -. "Desktop/Gaming hosts only" .-> D["GPU Yield Daemon (llm-ctl)<br/>Game detection / 1-click unload"]
     G -. "Optional Tier-5" .-> F["Pay-as-you-go Emergency API<br/>(Disabled normally, auto-enabled on outage)"]
 ```
@@ -29,8 +29,8 @@ flowchart LR
 
 | Path | Best For | Recommended Engine | Key Files |
 | :--- | :--- | :--- | :--- |
-| **Plan A: Pure Colab L4 Pool** | No local GPU, or 24/7 travel without leaving a desktop powered on | [`Basalt-Ada`](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.2`, `NVFP4`, `dflash2`, `kv=nvfp4`) | [`configs/basalt-colab-l4-24gb.example.json`](configs/basalt-colab-l4-24gb.example.json) · [`scripts/colab/bootstrap-basalt-ada.example.sh`](scripts/colab/bootstrap-basalt-ada.example.sh) |
-| **Plan B: Local GPU Only (16GB / 24GB+)** | RTX 5060 Ti 16GB, RTX 4090, RTX 5090, etc. | [`Basalt v0.11.0`](https://github.com/jesdga95/basalt) (Blackwell) or `Basalt-Ada` (Ada) | [`configs/basalt-rtx5060ti-16gb-linux.example.json`](configs/basalt-rtx5060ti-16gb-linux.example.json) · [`configs/basalt-rtx5060ti-16gb.example.json`](configs/basalt-rtx5060ti-16gb.example.json) |
+| **Plan A: Pure Colab L4 Pool** | No local GPU, or 24/7 travel without leaving a desktop powered on | [`Basalt-Ada v0.12.0-ada.1`](https://github.com/KurrynDev13/Basalt-Ada) (`NVFP4`, `dflash2`, `kv=nvfp4`) | [`configs/basalt-colab-l4-24gb.example.json`](configs/basalt-colab-l4-24gb.example.json) · [`scripts/colab/bootstrap-basalt-ada.example.sh`](scripts/colab/bootstrap-basalt-ada.example.sh) |
+| **Plan B: Local GPU Only (16GB / 24GB+)** | RTX 5060 Ti 16GB, RTX 4090, RTX 5090, etc. | [`Basalt v0.12.0`](https://github.com/jesdga95/basalt) (Blackwell) or `Basalt-Ada v0.12.0-ada.1` (Ada) | [`configs/basalt-rtx5060ti-16gb-linux.example.json`](configs/basalt-rtx5060ti-16gb-linux.example.json) · [`configs/basalt-rtx5060ti-16gb.example.json`](configs/basalt-rtx5060ti-16gb.example.json) |
 | **Plan C: Hybrid (Colab + Local GPU)** | Desktop/gaming when needed, headless Linux or local GPU when idle | Both engines + Orchestrator + Proxmox auto-handoff or `llm-ctl` | [`docs/proxmox-linux-gpu-handoff.en.md`](docs/proxmox-linux-gpu-handoff.en.md) · [`configs/orchestrator.env.example`](configs/orchestrator.env.example) |
 
 ---
@@ -71,7 +71,7 @@ flowchart LR
 7. **Beat Colab Peak `HTTP 503` Without IP Hopping**: Matrix testing 6 distinct exit IPs across 2 cloud ASNs (US/TW/HK/JP/SG) simultaneously returned `6/6` `HTTP 503` during peak hours — confirming cluster-level L4 scarcity rather than per-IP throttling. Lock fresh runtimes during off-peak windows (e.g. `12:00` local time to cover until `23:05`), keep `MIN_CU_THRESHOLD >= 32` (`> 11.2h × 2.73 CU/h`), fast-trip after 2 consecutive `503`s, and optionally wire a disabled-by-default Tier-5 pay-as-you-go API fallback.
 8. **Gateway Concurrency vs GPU Slots**: Keep `max-running: 2` on the GPU, but set gateway account concurrency `>= max concurrent bots` (e.g. `30`) so bursts queue cleanly in Basalt's FIFO queue instead of throwing `429`.
 9. **`Basalt /health` Returns HTTP 200 While Loading**: Always parse JSON and require `loaded === true && !paused` before routing traffic.
-10. **Engine Versions**: Upgrade Blackwell (`sm_120`, RTX 5060 Ti) to **`Basalt v0.11.0`** (remember to place `cublas64_13.dll` & `cublasLt64_13.dll` in `bin\`); keep Ada (`sm_89`, Colab L4) on **`Basalt-Ada v0.10.0-ada.2`** until `v0.11.0-ada.3` lands L2 prefetch (`#205`), INT8 prefill (`#206`), and resolves tight-VRAM issue `#200`.
+10. **Engine Versions**: Upgrade Blackwell (`sm_120`, RTX 5060 Ti) to **`Basalt v0.12.0`** (~`+7%` single-card Qwen4 decode, shared-system-prompt slot affinity, and tighter-VRAM DFlash 2 drafting; on Windows remember to place `cublas64_13.dll` & `cublasLt64_13.dll` in `bin\`); upgrade Ada (`sm_89`, Colab L4) to **`Basalt-Ada v0.12.0-ada.1`**, which rebases onto upstream `0.12.0` and includes all `sm_89` Qwen4 optimizations (`#203` table-free E2M1, `#205` L2 prefetch, `#206` INT8 Tensor-Core prefill, and `cp.async` expert tiles — existing v2 configs and `.basalt` packs work without conversion).
 11. **SSH Tunnel Compression & Native `/v1/messages` Passthrough**: Enabling `-C` zlib compression on Colab SSH tunnels (`COLAB_SSH_COMPRESSION="true"`, default on) cuts 220K-context (`800 KB` JSON) upload latency from **`1,987ms → 253ms` (7.9× faster)**. Pairing it with the optional zero-translation proxy [`orchestrator/qwen4_passthrough_proxy.py`](orchestrator/qwen4_passthrough_proxy.py) lets native Anthropic clients (e.g. Claude Code) hit Basalt's `/v1/messages` directly without `Anthropic → Chat → Responses` double-translation or SSE buffering, cutting live TTFT from `2.3–4.2s` down to **`0.31s`**.
 
 ---

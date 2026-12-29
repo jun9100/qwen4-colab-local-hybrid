@@ -2,7 +2,7 @@
 """
 Proxmox VE automatic exclusive single-GPU & RAM handoff between:
   - A priority Windows VM (gaming / desktop)
-  - A headless Linux inference VM (e.g. Ubuntu 24.04 + Basalt v0.11.0)
+  - A headless Linux inference VM (e.g. Ubuntu 24.04 + Basalt v0.12.0)
 
 Lifecycle rules:
   1. Windows VM pre-start:

@@ -7,7 +7,7 @@
 本方案在同一台 PVE 宿主机上并行维护一台轻量 **Ubuntu 24.04 无头 Linux 推理虚拟机**，通过 Proxmox 原生 `hookscript` 实现**单卡与大内存的全自动互斥热交接**：
 - **Windows 开机** → 自动优雅关停 Linux 推理 VM（落盘 `.prof` 专家热度表）→ 等待 PCIe 预留与内存释放 → Windows 无痛接管显卡（实测 `5.5s` 释放、`13s` 启动完成、零 Code 43）→ 触发 **Webhook 通知**；
 - **Windows 运行期间** → 任何手动或定时启动 Linux 推理 VM 的操作均会被 `pre-start` 钩子拦截，绝对保证 Windows / 游戏优先权；
-- **Windows 关机** → 跳过宿主机关机 / Windows 重启 / 备份锁等边界条件后，异步拉起 Linux 推理 VM → 等待 `Basalt v0.11.0 /health` 返回 `loaded: true`（冷启到模型满载实测约 **`52.5s`**）→ 触发 **Webhook 通知**。
+- **Windows 关机** → 跳过宿主机关机 / Windows 重启 / 备份锁等边界条件后，异步拉起 Linux 推理 VM → 等待 `Basalt v0.12.0 /health` 返回 `loaded: true`（冷启到模型满载实测约 **`52.5s`**）→ 触发 **Webhook 通知**。
 
 ---
 
@@ -42,7 +42,7 @@ sequenceDiagram
     participant U as PVE WebUI / CLI / 桌面
     participant H as hookscript (gpu-handoff-hook.sh)
     participant P as pve_gpu_handoff.py
-    participant L as Linux VM (Basalt v0.11.0)
+    participant L as Linux VM (Basalt v0.12.0)
     participant W as Windows 11 VM
     participant WH as Webhook 通知
 
@@ -92,7 +92,7 @@ sequenceDiagram
 ### 1. 准备无头 Linux GPU 虚拟机（以 Ubuntu 24.04 为例）
 
 1. 在 PVE 上创建 Linux VM（Q35 + OVMF + `cpu: host` + `balloon: 0` + `qemu-guest-agent` + `onboot: 0`，静态分配局域网 IP 与 `44 GiB` 内存，硬盘建议 `120–160 GiB`）。
-2. 在 VM 内安装 NVIDIA Open 驱动（如 `nvidia-driver-595-open`）、CUDA 13 cuBLAS（`libcublas-13-5`）与官方 Linux 版 `Basalt v0.11.0`。
+2. 在 VM 内安装 NVIDIA Open 驱动（如 `nvidia-driver-595-open`）、CUDA 13 cuBLAS（`libcublas-13-5`）与官方 Linux 版 `Basalt v0.12.0`。
 3. 放入模型包与配置：
    - 创建运行目录：`sudo mkdir -p /opt/llm/logs /opt/llm/secret && sudo chmod 700 /opt/llm/secret`
    - 配置模板：[`configs/basalt-rtx5060ti-16gb-linux.example.json`](../configs/basalt-rtx5060ti-16gb-linux.example.json) → `/opt/llm/basalt_config.json`

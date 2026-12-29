@@ -40,7 +40,7 @@ Measured on the **same NVIDIA L4 (`23,034 MiB` VRAM / `52 GiB` RAM / Ubuntu 24.0
 
 ### 3.1 Recommended Colab `Basalt-Ada` Configuration
 
-- Release archive: `KurrynDev13/Basalt-Ada` (`v0.10.0-ada.2` Linux x64 `.tar.gz` recommended for primary stability; see [Basalt Tuning Cheatsheet](basalt-tuning-cheatsheet.en.md) regarding `v0.11.0-ada.2` issue `#200` and upcoming `#203/#205/#206`).
+- Release archive: `KurrynDev13/Basalt-Ada` (**`v0.12.0-ada.1`** Linux x64 `.tar.gz` recommended; syncs upstream `Basalt 0.12.0` plus `#203/#205/#206` `sm_89` Ada kernels — see [Basalt Tuning Cheatsheet](basalt-tuning-cheatsheet.en.md)).
 - Pack: official `jesdga/Qwen4-35B-A3B-Basalt` (`Qwen4-35B-A3B-NVFP4.basalt`) or community abliterated `Shockem/Qwen4-35B-A3B-Abliterated-NVFP4-Basalt` (~`34.4 GB`, downloads in ~`95–99s` on Colab).
 - Port pitfall: **Colab already binds `127.0.0.1:8080`**. Bind `Basalt-Ada` to **`127.0.0.1:18080`** and forward it over SSH to local `18001` (`slot-a`) or `18002` (`slot-b`).
 - Ready-to-use templates: [`configs/basalt-colab-l4-24gb.example.json`](../configs/basalt-colab-l4-24gb.example.json) and [`scripts/colab/bootstrap-basalt-ada.example.sh`](../scripts/colab/bootstrap-basalt-ada.example.sh).
@@ -86,7 +86,7 @@ What actually works for 20–30 days of continuous Pure-Colab uptime:
 
 | Local VRAM | Recommended Engine | `kv` | Context × Slots | `ple-io` | Conversation Cache |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **16 GB** (RTX 5060 Ti / 4060 Ti 16 GB) | **`Basalt v0.11.0`** (Blackwell) / `Basalt-Ada` (Ada) | `nvfp4` | `262144 × 2` | `direct` + `ple-row-cache: 2097152` | `6144 MiB` RAM (`16` slots, `lru`, `min-tokens: 8192`) + `16384 MiB` NVMe |
+| **16 GB** (RTX 5060 Ti / 4060 Ti 16 GB) | **`Basalt v0.12.0`** (Blackwell) / `Basalt-Ada v0.12.0-ada.1` (Ada) | `nvfp4` | `262144 × 2` | `direct` + `ple-row-cache: 2097152` | `6144 MiB` RAM (`16` slots, `lru`, `min-tokens: 8192`) + `16384 MiB` NVMe |
 | **24 GB+** (RTX 3090 / 4090 / 5090) | `Basalt` / `Basalt-Ada` | `nvfp4` | `262144 × 2` | `ram` (≥48 GB host RAM) or `direct` | `12288–16384 MiB` RAM |
 
 ### 4.2 Critical Local Tuning
@@ -94,7 +94,7 @@ What actually works for 20–30 days of continuous Pure-Colab uptime:
 - **Always enable `conversation-cache-mib`**: Auditing 3,006 real requests showed `conversation-cache-mib: 0` wasted **67 minutes** on 450 cold ≥10K prefills. Enabling `6 GiB RAM + 16 GiB NVMe` dropped overnight mean latency to **`3.43s`**, P50 **`1.27s`**, and P50 TTFT **`0.08s`**.
 - **Align `pool-workers` to physical cores in VMs**: When vCPUs exceed host physical cores (e.g. 10 vCPU on a 6C/12T host), auto `pool = vCPU - 1` triggers AVX-2 hyperthread contention (`46%` host `sy`). Set `"pool-workers": <host_physical_cores - 1>` (e.g. `5` on a 6-core host).
 - **Disable Windows display-idle timeout**: Run [`scripts/windows/disable-wddm-idle-throttle.ps1`](../scripts/windows/disable-wddm-idle-throttle.ps1) to prevent the ~7% WDDM idle throughput drop.
-- **Upgrade note for `Basalt v0.11.0` on Windows**: Copy `cublas64_13.dll` and `cublasLt64_13.dll` into the new `bin\` directory and run `uv sync --frozen --no-dev`.
+- **Upgrade note for `Basalt v0.12.0` on Windows**: Copy `cublas64_13.dll` and `cublasLt64_13.dll` into the new `bin\` directory and run `uv sync --frozen --no-dev` (note legacy `--control-vector*` flags moved to `--adapter`).
 - **Shared desktop/gaming hosts (`scripts/windows/llm_ctl.py`)**: Runs as a Windows Scheduled Task on `:8081`, detects games by executable path and non-whitelisted VRAM usage (`>= 2048 MiB`), enforces weekend quiet hours, and supports 1-click desktop yielding (`scripts/windows/game-mode.example.ps1`, setting `manual.by = "local"` so the remote orchestrator immediately yields to Colab without fighting your desktop). Dedicated Linux GPU servers can skip `llm_ctl.py` completely.
 
 ---

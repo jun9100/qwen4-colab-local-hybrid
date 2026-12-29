@@ -7,7 +7,7 @@ If you pass a single discrete GPU (e.g. **RTX 5060 Ti 16 GB**) through to a **Wi
 This guide pairs your Windows VM with a lightweight **headless Ubuntu 24.04 inference VM** on the same PVE host and uses native Proxmox `hookscript` hooks to automate **exclusive GPU + host RAM handoffs** with webhook alerts:
 - **Windows boots** → gracefully stops the Linux inference VM (flushing its `.prof` expert hotness cache), waits for QEMU exit and PCI reservation release, hands over GPU + RAM cleanly (`5.5s` Linux stop, `13s` total `qm start`, zero Code 43), and sends a **webhook notification**.
 - **While Windows runs** → any manual or scheduled attempt to start the Linux VM is blocked in `pre-start`, strictly enforcing Windows / gaming priority.
-- **Windows shuts down** → skips host shutdown, Windows reboot, and backup/rollback lock edge cases, then asynchronously boots the Linux VM, polls `Basalt v0.11.0 /health` until `loaded: true` (`~52.5s` end-to-end), and sends a **webhook notification**.
+- **Windows shuts down** → skips host shutdown, Windows reboot, and backup/rollback lock edge cases, then asynchronously boots the Linux VM, polls `Basalt v0.12.0 /health` until `loaded: true` (`~52.5s` end-to-end), and sends a **webhook notification**.
 
 ---
 
@@ -42,7 +42,7 @@ sequenceDiagram
     participant U as PVE WebUI / CLI / Desktop
     participant H as hookscript (gpu-handoff-hook.sh)
     participant P as pve_gpu_handoff.py
-    participant L as Linux VM (Basalt v0.11.0)
+    participant L as Linux VM (Basalt v0.12.0)
     participant W as Windows 11 VM
     participant WH as Webhook Target
 
@@ -91,7 +91,7 @@ sequenceDiagram
 ### Step 1: Build the Headless Linux GPU VM (Ubuntu 24.04)
 
 1. Create a Linux VM on PVE (`q35`, `ovmf`, `cpu: host`, `balloon: 0`, `qemu-guest-agent`, `onboot: 0`, static LAN IP, `44 GiB` RAM, `120–160 GiB` disk).
-2. Inside the VM, install the NVIDIA open driver (e.g. `nvidia-driver-595-open`), CUDA 13 cuBLAS (`libcublas-13-5`), and official Linux `Basalt v0.11.0`.
+2. Inside the VM, install the NVIDIA open driver (e.g. `nvidia-driver-595-open`), CUDA 13 cuBLAS (`libcublas-13-5`), and official Linux `Basalt v0.12.0`.
 3. Install config and `systemd` unit:
    - Create runtime directories: `sudo mkdir -p /opt/llm/logs /opt/llm/secret && sudo chmod 700 /opt/llm/secret`
    - [`configs/basalt-rtx5060ti-16gb-linux.example.json`](../configs/basalt-rtx5060ti-16gb-linux.example.json) → `/opt/llm/basalt_config.json`

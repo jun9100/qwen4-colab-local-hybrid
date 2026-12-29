@@ -1,5 +1,5 @@
 [Unit]
-Description=Basalt v0.11.0 Qwen4-35B-A3B NVFP4 Inference Server (Headless Linux GPU VM)
+Description=Basalt v0.12.0 Qwen4-35B-A3B NVFP4 Inference Server (Headless Linux GPU VM)
 After=network-online.target
 Wants=network-online.target
 # Skip cleanly if this VM is booted for maintenance without a passed-through NVIDIA GPU
@@ -10,7 +10,7 @@ Type=simple
 WorkingDirectory=/opt/llm
 Environment=LD_LIBRARY_PATH=/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda/lib64
 ExecStartPre=-/usr/bin/nvidia-smi -pm 1
-ExecStart=/opt/llm/basalt/basalt-v0.11.0-linux-x64/bin/basalt serve --config /opt/llm/basalt_config.json --api-key-file /opt/llm/secret/apikey.txt
+ExecStart=/opt/llm/basalt/basalt-v0.12.0-linux-x64/bin/basalt serve --config /opt/llm/basalt_config.json --api-key-file /opt/llm/secret/apikey.txt
 Restart=on-failure
 RestartSec=5
 # Allow graceful SIGTERM exit so Basalt flushes expert-profile-save (.prof) on VM shutdown

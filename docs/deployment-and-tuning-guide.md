@@ -64,7 +64,7 @@ flowchart LR
 
 ### 3.1 推荐的 Colab 端 `Basalt-Ada` 配置
 
-- 发行包：`KurrynDev13/Basalt-Ada`（当前主力推荐 **`v0.10.0-ada.2`** Linux x64 `.tar.gz`，MIT 许可；注：`v0.11.0-ada.2` 虽已基于上游 `v0.11.0` 发布，但在 2026-12-26 存在紧显存 `qwen4exp` 静默退出 Issue `#200`，建议观望或等待收编 `#203/#205/#206` L2 预取与 INT8 Tensor Core Prefill 的下一版本再升级）
+- 发行包：`KurrynDev13/Basalt-Ada`（当前主力推荐 **`v0.12.0-ada.1`** Linux x64 `.tar.gz`，MIT 许可；已同步上游 `Basalt 0.12.0` 并完整收编 `#203/#205/#206` 等 `sm_89` 专属优化，详见 [Basalt 专项调优速查](basalt-tuning-cheatsheet.md)）
 - 模型包：官方原版 `jesdga/Qwen4-35B-A3B-Basalt` → `Qwen4-35B-A3B-NVFP4.basalt`，或无审核社区版 `Shockem/Qwen4-35B-A3B-Abliterated-NVFP4-Basalt` → `Qwen4-35B-A3B-Abliterated-NVFP4.basalt`（均约 `34.4 GB`，Colab 下载耗时约 `95–99s`）
 - 运行前提：解压后在目录内执行 `uv sync`（耗时 `<1s`），启动时注入 `LD_LIBRARY_PATH="/usr/local/cuda-13.0/lib64:${LD_LIBRARY_PATH:-}"`（兼容动态探测 `libcublas.so.13*`）。
 - 端口避坑：**Colab 虚拟机默认占用了 `127.0.0.1:8080`**，务必将 `Basalt-Ada` 绑定在 **`127.0.0.1:18080`**，本地通过 SSH 隧道映射到 `18001`（`slot-a`）或 `18002`（`slot-b`）。
@@ -195,7 +195,7 @@ flowchart LR
 
 | 本地硬件档位 | 推荐引擎 / 量化 | `kv` | `max-context` | `max-running` | `ple-io` | 内存会话缓存 | 磁盘会话缓存 |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **16 GB 显存**（如 RTX 5060 Ti / 4060 Ti 16G） | **`Basalt v0.11.0`** `NVFP4`（Blackwell）或 `Basalt-Ada`（Ada） | `nvfp4` | `262144` | `2` | `direct` + `ple-row-cache: 2097152` | `6144 MiB`（`16` 槽、`lru`、`8192` 下限） | `16384 MiB`（NVMe） |
+| **16 GB 显存**（如 RTX 5060 Ti / 4060 Ti 16G） | **`Basalt v0.12.0`** `NVFP4`（Blackwell）或 `Basalt-Ada v0.12.0-ada.1`（Ada） | `nvfp4` | `262144` | `2` | `direct` + `ple-row-cache: 2097152` | `6144 MiB`（`16` 槽、`lru`、`8192` 下限） | `16384 MiB`（NVMe） |
 | **24 GB 显存**（如 RTX 3090 / 4090） | `Basalt` / `Basalt-Ada` `NVFP4` | `nvfp4` | `262144` | `2` | `ram`（系统内存 ≥48G）或 `direct` | `12288–16384 MiB` | 按需开启 |
 | **低于 16 GB 显存** | 不建议强开 256K 双槽 | 视显存降档 | `65536–131072` | `1` | `direct` | 按空闲内存设置 | 建议开启 |
 
@@ -208,8 +208,8 @@ flowchart LR
 > - **PVE 直通虚拟机内存显示 `100%` 属于正常现象**：开启 `balloon: 0` + PCIe 显卡直通后，QEMU 会在启动时一次性锁死分配的全部内存用于 DMA，实际内存占用应以客户机操作系统内部读数为准。
 
 > [!TIP]
-> **Windows RTX 5060 Ti 16GB 升 `Basalt v0.11.0` + 实测提速三件套**：
-> 1. **直接升级至 `jesdga95/basalt v0.11.0`**：包含 `ple-io: "direct"` 与 Layer 0 异步重叠、Windows WDDM 单路 DFlash 2 CUDA Graph 复用、Windows 物理内存/Commit 分离守卫与 `kv=nvfp4` Tensor Core 直接解码；社区同卡实测 decode 提升 **+5.7%**（`351 → 371 tok/s`）。注意升级解压新目录后需将 `cublas64_13.dll` 与 `cublasLt64_13.dll` 拷至新版 `bin\` 目录并执行 `uv sync --frozen --no-dev`。
+> **本地 RTX 5060 Ti 16GB 升 `Basalt v0.12.0` + 实测提速三件套**：
+> 1. **直接升级至 `jesdga95/basalt v0.12.0`**：在 `v0.11.0`（`ple-io: "direct"` 与 Layer 0 异步重叠、WDDM 单路 DFlash 2 CUDA Graph 复用、Windows 物理内存/Commit 分离守卫、`kv=nvfp4` Tensor Core 直接解码）基础上，进一步融合 DFlash 2 drafter/verify kernel（单卡 Qwen4 解码再提速约 `+7%`）、加入多 Agent 共享系统提示词防踢槽与紧显存 DFlash 2 保留。注意 Windows 升级解压新目录后需将 `cublas64_13.dll` 与 `cublasLt64_13.dll` 拷至新版 `bin\` 目录并执行 `uv sync --frozen --no-dev`。
 > 2. **关闭 Windows 显示器熄屏超时（防 WDDM 隐性降频 ~7%）**：社区实测（PR `#4684`）即使启用了高性能电源计划、主机未睡眠，只要显示器超时触发熄屏（Windows 默认 AC 往往为 `900s`），WDDM 会使 decode 与 prefill 全线掉速约 `7%`。务必执行：
 >    ```powershell
 >    powercfg /change monitor-timeout-ac 0
@@ -220,7 +220,7 @@ flowchart LR
 > 3. **持久化热度表 + 增大 `ple-row-cache` + `bare` 收口**：在 `basalt_config.json` 中加上 `"expert-profile-save": "<DIR>/qwen4-5060ti.prof"`（休眠卸载或退出自动写出 `81,940` 字节热度表，唤醒免重学）、`"ple-row-cache": 2097152`（~180 MiB 内存行缓存，36 GiB+ 内存机器可大幅减少 `direct` 随机读）与 `"reasoning-wrap-up": "bare"`。实测 RTX 5060 Ti 16GB（Proxmox VE Win11 虚拟机，Shockem 无审核版 NVFP4）热加载仅 **`22.7s`**（`6,437/10,240` 专家驻留显存），中文代码生成达 **`253.2 tok/s`**（TTFT `0.28s`，DFlash 2 接受率 `75%`，VRAM 命中率 `94.1% → 97.0%`，`pcie=0.0%`）。
 > 4. **为什么不开 `--kv-disk`**：`v0.11.0` 新增的 `--kv-disk` 仅支持 `int8/fp16` KV 且必须单槽（`max-running=1`）并禁用对话缓存；已使用 `kv=nvfp4`（仅 `7.0 KB/tok`）+ `max-running=2` + `conversation-cache` 的方案不要开 `--kv-disk`。
 
-参考配置（`basalt_config.json`，16 GB 独显 + `Basalt v0.11.0` + 6 物理核虚拟化宿主机示例）：
+参考配置（`basalt_config.json`，16 GB 独显 + `Basalt v0.12.0` + 6 物理核虚拟化宿主机示例）：
 
 ```json
 {
@@ -256,9 +256,9 @@ flowchart LR
 ```
 
 > [!NOTE]
-> **后续值得盯紧的上游大升级**：
-> - **Colab L4（`Basalt-Ada` 下一版 `v0.11.0-ada.3`）**：正排队合入 `#203`（无查表 `__byte_perm` E2M1 解码，decode `+2~4%`）、`#205`（等待 CPU 专家时预读下一层进 L4 的 48 MB L2 缓存）、`#206`（`sm_89` NVFP4 MoE prefill 改走 INT8 Tensor Core `m16n8k32`）与 `#195`（顺序加载提速 ~2×），待 `#200` 紧显存问题确认修复后建议直接升级。
-> - **双端共用（`Basalt v0.12.0`）**：上游 `main` 与 PR `#4713` 已推进多 Agent 共享系统提示词槽位亲和防踢槽（实测 3 长对话+短协调器并发重读 `3 → 0`、吞吐翻倍）、`sm_120` decode 进一步融合优化及 SSE burst 合并发送。
+> **已落地的 `v0.12.0` / `v0.12.0-ada.1` 关键特性**：
+> - **Colab L4（`Basalt-Ada v0.12.0-ada.1`）**：已收编 `#203`（无查表 `__byte_perm` E2M1 解码）、`#205`（等待 CPU 专家时预读下一层进 L4 的 48 MB L2 缓存）、`#206`（`sm_89` NVFP4 MoE prefill 改走 INT8 Tensor Core `m16n8k32`）以及上游 `0.12.0` 全部改动。
+> - **双端共用（`Basalt v0.12.0`）**：已正式发布多 Agent 共享系统提示词槽位亲和防踢槽（`#4713`）、紧显存保留 DFlash 2 草稿图（`#5094`）、弹性加权专家缓存与统一 `--adapter` 接口（注意旧 `--control-vector*` 参数已移除）。
 
 ### 4.2 可选：桌面 / 游戏共用机 GPU 让渡守护（专用 Linux 算力机请跳过）
 
@@ -430,7 +430,7 @@ HOLIDAY_DATES="2027-01-01..2027-01-03,2027-02-05..2027-02-13,2027-04-03..2027-04
 | `ssh tunnel pid ... exited before port ... became healthy` | `colab ssh -- bash -s` 退出后远端僵死 `sshd` 未释放，触发 `HTTP 429`/`502` | 加 `setsid nohup`、`COLAB_TUNNEL_SETTLE_SEC="3"`、`0600` stderr 日志留痕及 `--force` 重试 `COLAB_TUNNEL_RETRIES="4"` |
 | 重负载预填充或出口抖动时活跃 SSH 隧道被误杀、触发 `502`/`429` 或 `audit` 误报授权失效 | 单次 `5s` 探活超时即强杀活跃隧道 / `whoami` 无网络重试 | 将 `/health` 默认超时放宽至 `10s`，存活 PID 连续 2 次探活失败才重连，并为 `audit whoami` 增加瞬时网络错误重试与原 `auth_ok` 状态保护 |
 | 本地独显 VM 推理时整机 CPU 飙满、宿主机 `sy` 达 `40%+` | `Basalt` 按 vCPU 数开满 CPU 专家线程（`vCPU - 1`），超过物理核引发超线程抢占 | 在 `basalt_config.json` 设 `"pool-workers": <宿主机物理核数 - 1>` 并重启 `Basalt` |
-| Windows 升级 `Basalt v0.11.0` 后启动报 `cublasLt64_13.dll` 缺失 | 官方 release zip 不捆绑 CUDA 13 cuBLAS 运行库 | 从旧版 `bin\` 或 NVIDIA CUDA 13 `libcublas` 补齐 `cublas64_13.dll` / `cublasLt64_13.dll` 至新版 `bin\` |
+| Windows 升级 `Basalt v0.11.0` / `v0.12.0` 后启动报 `cublasLt64_13.dll` 缺失 | 官方 release zip 不捆绑 CUDA 13 cuBLAS 运行库 | 从旧版 `bin\` 或 NVIDIA CUDA 13 `libcublas` 补齐 `cublas64_13.dll` / `cublasLt64_13.dll` 至新版 `bin\` |
 | Windows 16GB 卡长时间运行后吞吐无故整体掉 ~7% | 显示器熄屏超时（默认 AC `900s`）触发 WDDM 降频 | 执行 `powercfg /change monitor-timeout-ac 0` 与 `standby-timeout-ac 0` 并保持高性能电源计划 |
 | 小 `max_tokens` 请求（如 `512`/`1024`）客户端实测速度暴跌 | `answer-room: "auto"` 触发两段式思考收口并让模型多写过渡语 | 在 `models[0]` 配置 `"reasoning-wrap-up": "bare"`，按需评估显式 `"answer-room"` |
 | PVE 面板显示显卡直通 VM 内存长期 `100%` | `balloon: 0` + PCIe 直通锁定全部 DMA 内存 | 正常假象；以客户机内部（任务管理器 / 内存监控）读数为准 |
