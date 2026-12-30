@@ -10,7 +10,7 @@ Side-by-side verified parameters and upgrade guidance for **Qwen4-35B-A3B NVFP4*
 
 ## 1. Side-by-Side Configuration Matrix
 
-| Flag | RTX 5060 Ti 16 GB (`Basalt v0.12.0`) | Colab L4 24 GB (`Basalt-Ada v0.12.0-ada.1`) | Why |
+| Flag | RTX 5060 Ti 16 GB (`Basalt v0.12.0`) | Colab L4 24 GB (`Basalt-Ada v0.12.0-ada.2`) | Why |
 | :--- | :--- | :--- | :--- |
 | `kv` | `"nvfp4"` | `"nvfp4"` | `7.0 KB/tok` (vs `11.8 KB/tok` INT8); fits `262K × 2` on both 16 GB and 24 GB cards |
 | `max-context` | `262144` | `262144` | Multi-agent histories routinely pass `131K` |
@@ -54,13 +54,14 @@ Side-by-side verified parameters and upgrade guidance for **Qwen4-35B-A3B NVFP4*
 
 ---
 
-## 3. Colab L4 24 GB: Upgrading to `Basalt-Ada v0.12.0-ada.1`
+## 3. Colab L4 24 GB: Upgrading to `Basalt-Ada v0.12.0-ada.2`
 
-[`KurrynDev13/Basalt-Ada v0.12.0-ada.1`](https://github.com/KurrynDev13/Basalt-Ada/releases/tag/v0.12.0-ada.1) rebases onto upstream `Basalt 0.12.0` and incorporates all previously awaited `sm_89` (Ada Lovelace) Qwen4 optimizations and stability fixes:
+[`KurrynDev13/Basalt-Ada v0.12.0-ada.2`](https://github.com/KurrynDev13/Basalt-Ada/releases/tag/v0.12.0-ada.2) rebases onto upstream `Basalt 0.12.0` and incorporates all previously awaited `sm_89` (Ada Lovelace) Qwen4 optimizations and stability fixes:
 1. **Upstream `0.12.0` wins**: Multi-agent shared-system-prompt slot affinity (`#4713`), tighter-VRAM DFlash 2 graph retention (`#5094`), elastic weighted expert caching, `--vision dynamic` image downscaling, and long-context KV protection (`#5202`).
 2. **Full `sm_89` Ada kernel stack**:
    - `#203`: table-free `__byte_perm` E2M1→FP16 decode
    - `#205`: L2 prefetch of the next layer while waiting on CPU experts (leverages L4's **48 MB L2**)
    - `#206`, `#237`, `#240`: per-row INT8 `m16n8k32` and FP8 Tensor-Core NVFP4 MoE prefill below `sm_100`
    - `#259`, `#263`, `#265`, `67178c021`: `cp.async` expert tiles, in-register 7/8-row hyper-connection reads, and explicit Ada DFlash 2 tap writes.
-3. **One-line upgrade**: Point `COLAB_BASALT_ADA_URL` to the `v0.12.0-ada.1` `linux-x64.tar.gz` asset — existing `.basalt` packs and `version: 2` configs stay compatible (note value-taking engine flags no longer accept booleans, and legacy `--control-vector*` flags moved to `--adapter`).
+3. **`ada.2` tool-calling & Qwen4/Ada hardening**: Deduplicates unnamed grammar rules and raises the limit to `262,144` (`#294`, `#304`) so large multi-tool / MCP schemas parse cleanly; fixes Ada 17–32 row split GDN recurrence and FP8 scratch OOM handling (`#286`, `#295`, `#300`); preserves signed FP4 zeros and TF32 residual accuracy below `sm_100` (`#318`); and restores `POST /v1/trim` and request-ID plumbing.
+4. **One-line upgrade**: Point `COLAB_BASALT_ADA_URL` to the `v0.12.0-ada.2` `linux-x64.tar.gz` asset — existing `.basalt` packs and `version: 2` configs stay compatible (note value-taking engine flags no longer accept booleans, and legacy `--control-vector*` flags moved to `--adapter`).

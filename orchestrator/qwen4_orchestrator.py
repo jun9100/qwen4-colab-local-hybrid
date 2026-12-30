@@ -1748,7 +1748,7 @@ def harvest_colab_expert_profile(
 def remote_basalt_ada_bootstrap_script(cfg: dict[str, str]) -> str:
     url = cfg.get(
         "COLAB_BASALT_ADA_URL",
-        "https://github.com/KurrynDev13/Basalt-Ada/releases/download/v0.12.0-ada.1/basalt-v0.12.0-ada.1-linux-x64.tar.gz",
+        "https://github.com/KurrynDev13/Basalt-Ada/releases/download/v0.12.0-ada.2/basalt-v0.12.0-ada.2-linux-x64.tar.gz",
     ).strip()
     pack_repo = cfg.get("COLAB_BASALT_PACK_REPO", "jesdga/Qwen4-35B-A3B-Basalt").strip()
     pack_file = cfg.get("COLAB_BASALT_PACK_FILE", "Qwen4-35B-A3B-NVFP4.basalt").strip()

@@ -64,7 +64,7 @@ flowchart LR
 
 ### 3.1 推荐的 Colab 端 `Basalt-Ada` 配置
 
-- 发行包：`KurrynDev13/Basalt-Ada`（当前主力推荐 **`v0.12.0-ada.1`** Linux x64 `.tar.gz`，MIT 许可；已同步上游 `Basalt 0.12.0` 并完整收编 `#203/#205/#206` 等 `sm_89` 专属优化，详见 [Basalt 专项调优速查](basalt-tuning-cheatsheet.md)）
+- 发行包：`KurrynDev13/Basalt-Ada`（当前主力推荐 **`v0.12.0-ada.2`** Linux x64 `.tar.gz`，MIT 许可；已同步上游 `Basalt 0.12.0` 并完整收编 `#203/#205/#206` 等 `sm_89` 专属优化以及 `#294/#304` 大型工具 Grammar 上限提升，详见 [Basalt 专项调优速查](basalt-tuning-cheatsheet.md)）
 - 模型包：官方原版 `jesdga/Qwen4-35B-A3B-Basalt` → `Qwen4-35B-A3B-NVFP4.basalt`，或无审核社区版 `Shockem/Qwen4-35B-A3B-Abliterated-NVFP4-Basalt` → `Qwen4-35B-A3B-Abliterated-NVFP4.basalt`（均约 `34.4 GB`，Colab 下载耗时约 `95–99s`）
 - 运行前提：解压后在目录内执行 `uv sync`（耗时 `<1s`），启动时注入 `LD_LIBRARY_PATH="/usr/local/cuda-13.0/lib64:${LD_LIBRARY_PATH:-}"`（兼容动态探测 `libcublas.so.13*`）。
 - 端口避坑：**Colab 虚拟机默认占用了 `127.0.0.1:8080`**，务必将 `Basalt-Ada` 绑定在 **`127.0.0.1:18080`**，本地通过 SSH 隧道映射到 `18001`（`slot-a`）或 `18002`（`slot-b`）。
@@ -195,7 +195,7 @@ flowchart LR
 
 | 本地硬件档位 | 推荐引擎 / 量化 | `kv` | `max-context` | `max-running` | `ple-io` | 内存会话缓存 | 磁盘会话缓存 |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **16 GB 显存**（如 RTX 5060 Ti / 4060 Ti 16G） | **`Basalt v0.12.0`** `NVFP4`（Blackwell）或 `Basalt-Ada v0.12.0-ada.1`（Ada） | `nvfp4` | `262144` | `2` | `direct` + `ple-row-cache: 2097152` | `6144 MiB`（`16` 槽、`lru`、`8192` 下限） | `16384 MiB`（NVMe） |
+| **16 GB 显存**（如 RTX 5060 Ti / 4060 Ti 16G） | **`Basalt v0.12.0`** `NVFP4`（Blackwell）或 `Basalt-Ada v0.12.0-ada.2`（Ada） | `nvfp4` | `262144` | `2` | `direct` + `ple-row-cache: 2097152` | `6144 MiB`（`16` 槽、`lru`、`8192` 下限） | `16384 MiB`（NVMe） |
 | **24 GB 显存**（如 RTX 3090 / 4090） | `Basalt` / `Basalt-Ada` `NVFP4` | `nvfp4` | `262144` | `2` | `ram`（系统内存 ≥48G）或 `direct` | `12288–16384 MiB` | 按需开启 |
 | **低于 16 GB 显存** | 不建议强开 256K 双槽 | 视显存降档 | `65536–131072` | `1` | `direct` | 按空闲内存设置 | 建议开启 |
 
@@ -256,8 +256,8 @@ flowchart LR
 ```
 
 > [!NOTE]
-> **已落地的 `v0.12.0` / `v0.12.0-ada.1` 关键特性**：
-> - **Colab L4（`Basalt-Ada v0.12.0-ada.1`）**：已收编 `#203`（无查表 `__byte_perm` E2M1 解码）、`#205`（等待 CPU 专家时预读下一层进 L4 的 48 MB L2 缓存）、`#206`（`sm_89` NVFP4 MoE prefill 改走 INT8 Tensor Core `m16n8k32`）以及上游 `0.12.0` 全部改动。
+> **已落地的 `v0.12.0` / `v0.12.0-ada.2` 关键特性**：
+> - **Colab L4（`Basalt-Ada v0.12.0-ada.2`）**：已收编 `#203`（无查表 `__byte_perm` E2M1 解码）、`#205`（等待 CPU 专家时预读下一层进 L4 的 48 MB L2 缓存）、`#206`（`sm_89` NVFP4 MoE prefill 改走 INT8 Tensor Core `m16n8k32`）、`#294/#304`（Grammar 规则去重与 `262,144` 上限，适配大型工具 Schema）、Qwen4/Ada 稳定性修复以及上游 `0.12.0` 全部改动。
 > - **双端共用（`Basalt v0.12.0`）**：已正式发布多 Agent 共享系统提示词槽位亲和防踢槽（`#4713`）、紧显存保留 DFlash 2 草稿图（`#5094`）、弹性加权专家缓存与统一 `--adapter` 接口（注意旧 `--control-vector*` 参数已移除）。
 
 ### 4.2 可选：桌面 / 游戏共用机 GPU 让渡守护（专用 Linux 算力机请跳过）

@@ -73,7 +73,7 @@ class TestBootstrapScripts(unittest.TestCase):
         bash_src = orch.strip_jupyter_bash_magic(script)
         r = subprocess.run(["bash", "-n"], input=bash_src, text=True, capture_output=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("v0.12.0-ada.1/basalt-v0.12.0-ada.1-linux-x64.tar.gz", script)
+        self.assertIn("v0.12.0-ada.2/basalt-v0.12.0-ada.2-linux-x64.tar.gz", script)
         self.assertIn('"reasoning-wrap-up": "bare"', script)
         self.assertIn('"expert-profile-save": "/content/qwen4-l4.prof"', script)
         self.assertIn("--api-key-file /content/basalt-api-key", script)
