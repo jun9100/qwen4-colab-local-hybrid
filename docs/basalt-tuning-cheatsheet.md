@@ -10,7 +10,7 @@
 
 ## 1. 参数逐项对照表
 
-| 参数 | RTX 5060 Ti 16GB (`Basalt v0.12.0`) | Colab L4 24GB (`Basalt-Ada v0.12.0-ada.1`) | 原因与实测依据 |
+| 参数 | RTX 5060 Ti 16GB (`Basalt v0.12.0`) | Colab L4 24GB (`Basalt-Ada v0.12.0-ada.2`) | 原因与实测依据 |
 | --- | --- | --- | --- |
 | `kv` | `"nvfp4"` | `"nvfp4"` | 仅 `7.0 KB/tok`（vs INT8 `11.8 KB/tok`），16GB 与 24GB 均可开足 `262K × 2` 槽位 |
 | `max-context` | `262144` | `262144` | 生产多轮 Agent 常破 `131K`，切勿为省显存砍到 `131072` |
@@ -55,17 +55,18 @@
 
 ---
 
-## 3. Colab L4 24GB（Linux）升级 `Basalt-Ada v0.12.0-ada.1` 与跨班接力
+## 3. Colab L4 24GB（Linux）升级 `Basalt-Ada v0.12.0-ada.2` 与跨班接力
 
-### 为什么推荐从 `v0.10.0-ada.2` 升级至 `Basalt-Ada v0.12.0-ada.1`
-[`KurrynDev13/Basalt-Ada v0.12.0-ada.1`](https://github.com/KurrynDev13/Basalt-Ada/releases/tag/v0.12.0-ada.1) 已同步上游 `Basalt 0.12.0` 全部改进，并完整收编了此前观望的全部 `sm_89`（Ada Lovelace）专属优化与稳定性修复：
+### 为什么推荐从 `v0.10.0-ada.2` 升级至 `Basalt-Ada v0.12.0-ada.2`
+[`KurrynDev13/Basalt-Ada v0.12.0-ada.2`](https://github.com/KurrynDev13/Basalt-Ada/releases/tag/v0.12.0-ada.2) 已同步上游 `Basalt 0.12.0` 全部改进，并完整收编了此前观望的全部 `sm_89`（Ada Lovelace）专属优化与稳定性修复：
 1. **同步上游 `0.12.0` 核心红利**：多 Agent 共享系统提示词槽位亲和防踢槽（`#4713`）、紧显存保留 DFlash 2 草稿图（`#5094`）、弹性加权专家缓存、`--vision dynamic` 大图自动缩放与长上下文 KV 保护（`#5202`）；
 2. **完整收编 `sm_89` 专属内核优化**：
    - 无查表 `__byte_perm` E2M1→FP16 转换（`#203`）；
    - 等待 CPU 专家计算时预读下一层进 L4 的 **48 MB 大 L2**（`#205`）；
    - `sm_89` NVFP4 MoE prefill 改用 per-row INT8 `m16n8k32` / FP8 Tensor Core（`#206`、`#237`、`#240`）；
    - `cp.async` 专家块加载、寄存器内 7/8-row hyper-connection 读取与 Ada DFlash 2 tap 显式写入修复（`#259`、`#263`、`#265`、`67178c021`）。
-3. **零迁移成本**：只需更新环境变量 `COLAB_BASALT_ADA_URL` 至 `v0.12.0-ada.1` 发行包即可，无需重新转换 `.basalt` 模型或修改现有 `version: 2` 配置（注意 `v0.12.0-ada.1` 起不再接受给取值型引擎参数传布尔值，且旧 `--control-vector*` 已替换为 `--adapter`）。
+3. **`ada.2` 工具调用与 Qwen4/Ada 稳定性加固**：相同匿名 Grammar 规则去重并将上限提升至 `262,144`（`#294`、`#304`，大幅改善多工具/MCP 大 Schema 解析）、修复 Ada 17–32 行 split GDN 递归与 FP8 scratch OOM 优雅报错（`#286`、`#295`、`#300`）、保留 `sm_100` 以下带符号 FP4 零值与 TF32 残差精度（`#318`），并恢复 `POST /v1/trim` 与 Request ID 透传。
+4. **零迁移成本**：只需更新环境变量 `COLAB_BASALT_ADA_URL` 至 `v0.12.0-ada.2` 发行包即可，无需重新转换 `.basalt` 模型或修改现有 `version: 2` 配置（注意 `v0.12.0-ada` 系列起不再接受给取值型引擎参数传布尔值，且旧 `--control-vector*` 已替换为 `--adapter`）。
 
 ### L4 跨班专家热度接力机制
 Colab L4 24GB 实测显存常驻 **`9,683 / 10,240`** 个专家（`94.5%`），其余 `~557` 个在 RAM 中靠自适应换入补热。

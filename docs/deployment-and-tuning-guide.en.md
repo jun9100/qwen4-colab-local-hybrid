@@ -40,7 +40,7 @@ Measured on the **same NVIDIA L4 (`23,034 MiB` VRAM / `52 GiB` RAM / Ubuntu 24.0
 
 ### 3.1 Recommended Colab `Basalt-Ada` Configuration
 
-- Release archive: `KurrynDev13/Basalt-Ada` (**`v0.12.0-ada.1`** Linux x64 `.tar.gz` recommended; syncs upstream `Basalt 0.12.0` plus `#203/#205/#206` `sm_89` Ada kernels — see [Basalt Tuning Cheatsheet](basalt-tuning-cheatsheet.en.md)).
+- Release archive: `KurrynDev13/Basalt-Ada` (**`v0.12.0-ada.2`** Linux x64 `.tar.gz` recommended; syncs upstream `Basalt 0.12.0`, `#203/#205/#206` `sm_89` Ada kernels, and `#294/#304` 262K tool-grammar limits — see [Basalt Tuning Cheatsheet](basalt-tuning-cheatsheet.en.md)).
 - Pack: official `jesdga/Qwen4-35B-A3B-Basalt` (`Qwen4-35B-A3B-NVFP4.basalt`) or community abliterated `Shockem/Qwen4-35B-A3B-Abliterated-NVFP4-Basalt` (~`34.4 GB`, downloads in ~`95–99s` on Colab).
 - Port pitfall: **Colab already binds `127.0.0.1:8080`**. Bind `Basalt-Ada` to **`127.0.0.1:18080`** and forward it over SSH to local `18001` (`slot-a`) or `18002` (`slot-b`).
 - Ready-to-use templates: [`configs/basalt-colab-l4-24gb.example.json`](../configs/basalt-colab-l4-24gb.example.json) and [`scripts/colab/bootstrap-basalt-ada.example.sh`](../scripts/colab/bootstrap-basalt-ada.example.sh).
@@ -86,7 +86,7 @@ What actually works for 20–30 days of continuous Pure-Colab uptime:
 
 | Local VRAM | Recommended Engine | `kv` | Context × Slots | `ple-io` | Conversation Cache |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **16 GB** (RTX 5060 Ti / 4060 Ti 16 GB) | **`Basalt v0.12.0`** (Blackwell) / `Basalt-Ada v0.12.0-ada.1` (Ada) | `nvfp4` | `262144 × 2` | `direct` + `ple-row-cache: 2097152` | `6144 MiB` RAM (`16` slots, `lru`, `min-tokens: 8192`) + `16384 MiB` NVMe |
+| **16 GB** (RTX 5060 Ti / 4060 Ti 16 GB) | **`Basalt v0.12.0`** (Blackwell) / `Basalt-Ada v0.12.0-ada.2` (Ada) | `nvfp4` | `262144 × 2` | `direct` + `ple-row-cache: 2097152` | `6144 MiB` RAM (`16` slots, `lru`, `min-tokens: 8192`) + `16384 MiB` NVMe |
 | **24 GB+** (RTX 3090 / 4090 / 5090) | `Basalt` / `Basalt-Ada` | `nvfp4` | `262144 × 2` | `ram` (≥48 GB host RAM) or `direct` | `12288–16384 MiB` RAM |
 
 ### 4.2 Critical Local Tuning
